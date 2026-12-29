@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "cause_key": {
+      "type": "string"
+    },
+    "failure_count": {
+      "type": "integer"
+    }
+  },
+  "required": [
+    "cause_key",
+    "failure_count"
+  ],
+  "title": "MEM-03 input",
+  "type": "object"
+}

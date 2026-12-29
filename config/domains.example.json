@@ -1,0 +1,19 @@
+{
+  "_comment": "Generic example. Copy to config/domains.local.json (git-ignored) and edit. All values are placeholders.",
+  "domains": [
+    {"id": "research", "label": "研究", "description": "Experiments, papers, and analysis work.",
+     "thresholds": {"score_min": 0.0, "score_max": 1.0, "experiments_capacity_per_day": 3}},
+    {"id": "study", "label": "学習", "description": "Courses, exams, and review cycles.",
+     "thresholds": {"drift_tolerance": 0.05, "capacity_units_per_day": 4, "pass_threshold": 0.6}},
+    {"id": "routine", "label": "日常", "description": "Recurring daily habits and their records.",
+     "thresholds": {"amount_floor": 100.0, "amount_ceiling": 200.0, "secondary_target": 50.0, "trend_tolerance": 2.0}},
+    {"id": "schedule", "label": "予定", "description": "Calendar, fixed events, and time blocks.",
+     "thresholds": {"min_block_minutes": 30, "min_sleep_minutes": 420}},
+    {"id": "dev", "label": "個人開発", "description": "Personal software projects.",
+     "thresholds": {"notify_threshold": 0.8, "budget": 10}},
+    {"id": "hobby", "label": "趣味", "description": "Creative and leisure activities.",
+     "thresholds": {"budget": 5}},
+    {"id": "career", "label": "キャリア", "description": "Applications, interviews, and skill levels.",
+     "thresholds": {"max_level": 5, "factors": {"skill_a": 2.0}}}
+  ]
+}

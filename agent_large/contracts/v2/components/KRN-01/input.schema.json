@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "input_version": {
+      "type": "string"
+    },
+    "step": {
+      "type": "string"
+    },
+    "task_id": {
+      "type": "string"
+    },
+    "to_state": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "task_id",
+    "step",
+    "input_version",
+    "to_state"
+  ],
+  "title": "KRN-01 input",
+  "type": "object"
+}

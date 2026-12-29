@@ -1,0 +1,10 @@
+{
+  "component": "OBS-02",
+  "outputs": {
+    "branch": "branch-a",
+    "frontload_steps": [
+      "prep-a"
+    ]
+  },
+  "status": "ok"
+}

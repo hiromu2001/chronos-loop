@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "branches": {
+      "type": "array"
+    },
+    "wait_reason": {
+      "type": "string"
+    },
+    "waiting_task_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "waiting_task_id",
+    "wait_reason",
+    "branches"
+  ],
+  "title": "OBS-02 input",
+  "type": "object"
+}

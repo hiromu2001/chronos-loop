@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "domains": {
+      "type": "array"
+    },
+    "events": {
+      "type": "array"
+    }
+  },
+  "required": [
+    "domains",
+    "events"
+  ],
+  "title": "UIX-01 input",
+  "type": "object"
+}

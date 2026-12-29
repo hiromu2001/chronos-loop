@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "changed": {
+      "type": "boolean"
+    },
+    "event_kind": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "changed",
+    "event_kind"
+  ],
+  "title": "OBS-01 output",
+  "type": "object"
+}

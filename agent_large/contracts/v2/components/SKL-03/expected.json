@@ -1,0 +1,9 @@
+{
+  "component": "SKL-03",
+  "outputs": {
+    "passed": true,
+    "production_activated": false,
+    "rollback_ready": true
+  },
+  "status": "ok"
+}

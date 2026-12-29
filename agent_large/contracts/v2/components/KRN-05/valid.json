@@ -1,0 +1,14 @@
+{
+  "effect_key": {
+    "occurrence_id": "occ-1",
+    "operation": "write",
+    "scope": "local",
+    "target": "example"
+  },
+  "run_key": {
+    "domain": "dev",
+    "input_version": "0000000000000000000000000000000000000000000000000000000000000000",
+    "step": "collect",
+    "task_id": "task-example-1"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "component": "OBS-03",
+  "outputs": {
+    "deferred_events": [
+      "event-example-1"
+    ],
+    "notify_now": false
+  },
+  "status": "ok"
+}

@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "effect_key": {
+      "type": "object"
+    },
+    "run_key": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "run_key",
+    "effect_key"
+  ],
+  "title": "KRN-05 input",
+  "type": "object"
+}

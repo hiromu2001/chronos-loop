@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "constraints": {
+      "type": "object"
+    },
+    "deadline": {
+      "type": "string"
+    },
+    "goal_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "goal_id",
+    "deadline",
+    "constraints"
+  ],
+  "title": "KRN-03 input",
+  "type": "object"
+}

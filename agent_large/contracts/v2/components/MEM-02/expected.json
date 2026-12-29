@@ -1,0 +1,10 @@
+{
+  "component": "MEM-02",
+  "outputs": {
+    "confidence": 0.7,
+    "tendency": {
+      "option-a": 0.8
+    }
+  },
+  "status": "ok"
+}

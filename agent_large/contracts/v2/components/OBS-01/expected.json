@@ -1,0 +1,8 @@
+{
+  "component": "OBS-01",
+  "outputs": {
+    "changed": true,
+    "event_kind": "changed"
+  },
+  "status": "ok"
+}

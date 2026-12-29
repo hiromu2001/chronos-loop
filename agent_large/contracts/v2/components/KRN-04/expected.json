@@ -1,0 +1,12 @@
+{
+  "component": "KRN-04",
+  "outputs": {
+    "ranked_task_ids": [
+      "task-example-1"
+    ],
+    "scores": {
+      "task-example-1": 1.5
+    }
+  },
+  "status": "ok"
+}

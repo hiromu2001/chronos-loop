@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "feedback_id": {
+      "type": "string"
+    },
+    "occurrences": {
+      "type": "integer"
+    }
+  },
+  "required": [
+    "feedback_id",
+    "occurrences"
+  ],
+  "title": "MEM-04 input",
+  "type": "object"
+}

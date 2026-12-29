@@ -1,0 +1,9 @@
+{
+  "component": "MEM-03",
+  "outputs": {
+    "escalate": true,
+    "next_action": "promote-owner",
+    "root_cause": "example-cause"
+  },
+  "status": "ok"
+}

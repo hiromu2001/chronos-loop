@@ -1,0 +1,8 @@
+{
+  "component": "UIX-01",
+  "outputs": {
+    "dashboard_ref": "dashboard-example-1",
+    "notifications": []
+  },
+  "status": "ok"
+}

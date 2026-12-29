@@ -1,0 +1,132 @@
+"""UIX-01 HTMLレンダリング。
+
+自己完結（外部リソース・スクリプト・フォームなし）、全入力エスケープ。
+承認ボタンとキルスイッチは表示のみ（disabled、送信先なし）で、
+承認はペイロードSHA束縛トークンを通す前提（事前レビュー修正I）。
+ローカル/private限定表示であることを画面内に明記する。公開ホストへ出さない。
+個人情報らしき文字列（メール・トークン様式）が混入したら描画を止める。
+"""
+from __future__ import annotations
+
+import html
+import re
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_TOKEN_RE = re.compile(r"\b(?:sk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b")
+_EXTERNAL_RE = re.compile(r"https?://", re.IGNORECASE)
+
+
+class PrivacyViolation(ValueError):
+    """個人情報・認証情報・外部URLの混入。描画しない。"""
+
+
+def _check_clean(text: str) -> None:
+    if _EMAIL_RE.search(text):
+        raise PrivacyViolation("email-like string in dashboard data")
+    if _TOKEN_RE.search(text):
+        raise PrivacyViolation("token-like string in dashboard data")
+    if _EXTERNAL_RE.search(text):
+        raise PrivacyViolation("external URL in dashboard data (self-contained only)")
+
+
+def _e(value) -> str:
+    return html.escape(str(value), quote=True)
+
+
+_CSS = (
+    "body{font-family:sans-serif;margin:1rem;line-height:1.6}"
+    "section{border:1px solid #888;border-radius:8px;padding:.8rem;margin:.8rem 0}"
+    ".disabled{color:#b00;text-decoration:underline}"
+    "button{padding:.4rem 1rem}"
+    "table{border-collapse:collapse}td,th{border:1px solid #aaa;padding:.2rem .6rem}"
+)
+
+
+def _approval_html(a: dict) -> str:
+    sha = _e(a["payload_sha"])
+    return (
+        f"<li>【{_e(a['domain_label'])}】{_e(a['title'])}"
+        + (f"／リスク: {_e(a['risk'])}" if a.get("risk") else "")
+        + f' <button type="button" disabled data-payload-sha="{sha}"'
+        ' title="承認はペイロードSHA束縛トークンを通す前提の表示のみ">承認（表示のみ）</button>'
+        f" <small>束縛SHA: {sha[:12]}…</small></li>"
+    )
+
+
+def render_html(dashboard: dict, title: str = "一覧画面") -> str:
+    """一覧画面HTMLを生成する。外部リソースを一切参照しない。"""
+    ov = dashboard["overview"]
+    parts: list[str] = [
+        "<!DOCTYPE html>",
+        '<html lang="ja"><head><meta charset="utf-8">',
+        f"<title>{_e(title)}</title><style>{_CSS}</style></head><body>",
+        f"<h1>{_e(title)}</h1>",
+        "<p>この画面はローカル／private限定です。公開ホストへ出しません。"
+        "承認ボタンと停止スイッチは表示のみで、この画面から送信はしません。</p>",
+    ]
+
+    # オーバービュー
+    parts.append("<section><h2>全分野オーバービュー</h2>")
+    for d in ov["disabled_domains"]:
+        parts.append(f'<p class="disabled">⚠️【{_e(d["label"])}】障害のため停止中</p>')
+    c = ov["counts"]
+    parts.append(
+        f"<p>全タスク{ov['task_total']}件（完了{c['done']}／実行中{c['running']}／"
+        f"着手可能{c['ready']}／失敗{c['failed']}）／承認待ち{ov['approval_count']}件／"
+        f"稼働ループ{ov['running_loop_count']}件</p>"
+    )
+    parts.append(f"<h3>夜間成果（{ov['night_result_count']}件）</h3><ul>")
+    for n in ov["night_results"]:
+        parts.append(
+            f"<li>【{_e(n['domain_label'])}】{_e(n['title'])}"
+            + (f" — {_e(n['summary'])}" if n["summary"] else "")
+            + (f"（証拠{n['evidence_count']}件）" if n["evidence_count"] else "")
+            + "</li>"
+        )
+    parts.append("</ul><h3>稼働ループ</h3><ul>")
+    for loop in ov["running_loops"]:
+        parts.append(
+            f"<li>【{_e(loop['domain_label'])}】{_e(loop['title'] or loop['loop_id'])}"
+            f"（{_e(loop['state'])}）</li>"
+        )
+    parts.append("</ul><h3>承認待ち（1か所集約）</h3><ul>")
+    parts.extend(_approval_html(a) for a in ov["approvals"])
+    parts.append("</ul>")
+    parts.append(
+        '<p><button type="button" disabled title="表示のみ">全停止スイッチ（表示のみ）</button></p>'
+    )
+    parts.append("</section>")
+
+    # 7分野タブ（detailsで自己完結、JS不要）
+    for tab in dashboard["tabs"]:
+        tc = tab["counts"]
+        parts.append(f"<section><details><summary>【{_e(tab['label'])}】")
+        if tab["disabled"]:
+            parts.append(' <span class="disabled">停止中</span>')
+        parts.append(
+            f" 完了{tc['done']}／実行中{tc['running']}／着手可能{tc['ready']}"
+            f"／失敗{tc['failed']}</summary>"
+        )
+        if tab["kpi"]:
+            parts.append("<table>")
+            for name, value in tab["kpi"].items():
+                parts.append(f"<tr><th>{_e(name)}</th><td>{_e(value)}</td></tr>")
+            parts.append("</table>")
+        parts.append("<ul>")
+        for t in tab["tasks"]:
+            parts.append(
+                f"<li>{_e(t['title'])}（{_e(t['state'])}）"
+                + (f" — {_e(t['detail'])}" if t["detail"] else "")
+                + "</li>"
+            )
+        parts.append("</ul>")
+        if tab["approvals"]:
+            parts.append("<h4>承認待ち</h4><ul>")
+            parts.extend(_approval_html(a) for a in tab["approvals"])
+            parts.append("</ul>")
+        parts.append("</details></section>")
+
+    parts.append("</body></html>")
+    out = "\n".join(parts)
+    _check_clean(out)
+    return out

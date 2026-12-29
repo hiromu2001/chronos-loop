@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "dashboard_ref": {
+      "type": "string"
+    },
+    "notifications": {
+      "type": "array"
+    }
+  },
+  "required": [
+    "dashboard_ref",
+    "notifications"
+  ],
+  "title": "UIX-01 output",
+  "type": "object"
+}

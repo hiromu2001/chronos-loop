@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "candidate_id": {
+      "type": "string"
+    },
+    "replay_cases": {
+      "type": "array"
+    }
+  },
+  "required": [
+    "candidate_id",
+    "replay_cases"
+  ],
+  "title": "VRF-03 input",
+  "type": "object"
+}

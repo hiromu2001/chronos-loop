@@ -1,0 +1,8 @@
+{
+  "component": "SKL-02",
+  "outputs": {
+    "reasons": [],
+    "verdict": "pass-to-isolated-test"
+  },
+  "status": "ok"
+}

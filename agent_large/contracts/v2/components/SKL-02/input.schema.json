@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "candidate": {
+      "type": "object"
+    },
+    "requested_permissions": {
+      "type": "array"
+    }
+  },
+  "required": [
+    "candidate",
+    "requested_permissions"
+  ],
+  "title": "SKL-02 input",
+  "type": "object"
+}

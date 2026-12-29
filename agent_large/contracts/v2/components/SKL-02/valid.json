@@ -1,0 +1,9 @@
+{
+  "candidate": {
+    "license": "MIT",
+    "name": "example-skill"
+  },
+  "requested_permissions": [
+    "read-local-files"
+  ]
+}

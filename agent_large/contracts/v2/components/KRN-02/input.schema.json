@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "owner_id": {
+      "type": "string"
+    },
+    "resource": {
+      "type": "string"
+    },
+    "ttl_seconds": {
+      "type": "integer"
+    }
+  },
+  "required": [
+    "resource",
+    "owner_id",
+    "ttl_seconds"
+  ],
+  "title": "KRN-02 input",
+  "type": "object"
+}

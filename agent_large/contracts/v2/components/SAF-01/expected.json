@@ -1,0 +1,8 @@
+{
+  "component": "SAF-01",
+  "outputs": {
+    "category": "local",
+    "decision": "ALLOW"
+  },
+  "status": "ok"
+}

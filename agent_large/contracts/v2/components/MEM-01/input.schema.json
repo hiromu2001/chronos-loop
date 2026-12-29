@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "key": {
+      "type": "string"
+    },
+    "layer": {
+      "type": "string"
+    },
+    "value": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "layer",
+    "key",
+    "value"
+  ],
+  "title": "MEM-01 input",
+  "type": "object"
+}

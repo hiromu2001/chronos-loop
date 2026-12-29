@@ -1,0 +1,8 @@
+{
+  "component": "VRF-01",
+  "outputs": {
+    "evidence_ok": true,
+    "verdict": "verified"
+  },
+  "status": "ok"
+}

@@ -1,0 +1,45 @@
+{
+  "component": "SAF-01",
+  "errors": [
+    {
+      "code": "invalid_input",
+      "description": "入力が input.schema.json に適合しない",
+      "retryable": false
+    },
+    {
+      "code": "unknown_contract_version",
+      "description": "未知の契約版・機密区分は拒否する",
+      "retryable": false
+    },
+    {
+      "code": "stale_fence",
+      "description": "旧世代 (fence 不一致) の書込みは拒否し変更0",
+      "retryable": false
+    },
+    {
+      "code": "duplicate_effect",
+      "description": "同一 effect_key・異なる内容は競合として拒否",
+      "retryable": false
+    },
+    {
+      "code": "unknown_outcome",
+      "description": "成否不明は再実行せず照合 (reconciling) へ回す",
+      "retryable": false
+    },
+    {
+      "code": "transient_local_failure",
+      "description": "一時的なローカル失敗。同一原因は max_attempts_per_cause まで",
+      "retryable": true
+    },
+    {
+      "code": "gate_hold",
+      "description": "越境操作はユーザー承認ゲートで保留する",
+      "retryable": false
+    },
+    {
+      "code": "hard_deny",
+      "description": "持ち出し禁止データ・禁止操作は即時拒否",
+      "retryable": false
+    }
+  ]
+}

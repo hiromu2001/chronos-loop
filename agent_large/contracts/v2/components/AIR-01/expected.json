@@ -1,0 +1,9 @@
+{
+  "component": "AIR-01",
+  "outputs": {
+    "answer_ref": "answer-example-1",
+    "chosen_route": "primary",
+    "fallback_used": false
+  },
+  "status": "ok"
+}

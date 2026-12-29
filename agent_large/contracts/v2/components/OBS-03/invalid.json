@@ -1,0 +1,9 @@
+{
+  "pending_events": [
+    "event-example-1"
+  ],
+  "quiet_window": {
+    "end": "06:00",
+    "start": "22:00"
+  }
+}

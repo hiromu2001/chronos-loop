@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "clean": {
+      "type": "boolean"
+    },
+    "findings": {
+      "type": "array"
+    },
+    "published": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "clean",
+    "findings",
+    "published"
+  ],
+  "title": "PUB-01 output",
+  "type": "object"
+}

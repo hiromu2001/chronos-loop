@@ -1,0 +1,8 @@
+{
+  "effect_key": {
+    "occurrence_id": "occ-1",
+    "operation": "write",
+    "scope": "local",
+    "target": "example"
+  }
+}

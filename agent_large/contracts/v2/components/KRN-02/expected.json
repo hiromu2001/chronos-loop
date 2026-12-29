@@ -1,0 +1,9 @@
+{
+  "component": "KRN-02",
+  "outputs": {
+    "epoch": 1,
+    "expires_at": "2030-01-01T00:05:00Z",
+    "lease_id": "lease-example-1"
+  },
+  "status": "ok"
+}

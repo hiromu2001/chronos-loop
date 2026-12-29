@@ -1,0 +1,8 @@
+{
+  "chain": [
+    "primary",
+    "fallback"
+  ],
+  "prompt_ref": "prompt-example-1",
+  "task_kind": "judgment"
+}

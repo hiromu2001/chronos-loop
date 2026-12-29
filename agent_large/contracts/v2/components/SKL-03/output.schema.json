@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "passed": {
+      "type": "boolean"
+    },
+    "production_activated": {
+      "type": "boolean"
+    },
+    "rollback_ready": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "passed",
+    "rollback_ready",
+    "production_activated"
+  ],
+  "title": "SKL-03 output",
+  "type": "object"
+}

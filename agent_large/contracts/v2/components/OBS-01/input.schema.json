@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "current_digest": {
+      "type": "string"
+    },
+    "previous_digest": {
+      "type": "string"
+    },
+    "target_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "target_id",
+    "previous_digest",
+    "current_digest"
+  ],
+  "title": "OBS-01 input",
+  "type": "object"
+}

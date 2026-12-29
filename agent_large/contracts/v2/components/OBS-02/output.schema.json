@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "branch": {
+      "type": "string"
+    },
+    "frontload_steps": {
+      "type": "array"
+    }
+  },
+  "required": [
+    "frontload_steps",
+    "branch"
+  ],
+  "title": "OBS-02 output",
+  "type": "object"
+}

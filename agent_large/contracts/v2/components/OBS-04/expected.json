@@ -1,0 +1,11 @@
+{
+  "component": "OBS-04",
+  "outputs": {
+    "confidence": 0.95,
+    "needs_confirmation": false,
+    "record": {
+      "value": 42
+    }
+  },
+  "status": "ok"
+}

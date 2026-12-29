@@ -1,0 +1,9 @@
+{
+  "component": "KRN-01",
+  "outputs": {
+    "revision": 1,
+    "run_id": "run-example-1",
+    "state": "claimed"
+  },
+  "status": "ok"
+}

@@ -1,0 +1,8 @@
+{
+  "component": "SAF-02",
+  "outputs": {
+    "disabled": true,
+    "stop_generation": 1
+  },
+  "status": "ok"
+}

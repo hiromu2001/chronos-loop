@@ -1,0 +1,7 @@
+{
+  "candidate_id": "candidate-example-1",
+  "replay_cases": [
+    "case-a",
+    "case-b"
+  ]
+}

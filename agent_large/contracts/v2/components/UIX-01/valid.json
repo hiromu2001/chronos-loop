@@ -1,0 +1,14 @@
+{
+  "domains": [
+    "research",
+    "study",
+    "routine",
+    "schedule",
+    "dev",
+    "hobby",
+    "career"
+  ],
+  "events": [
+    "event-example-1"
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "component": "SKL-01",
+  "outputs": {
+    "candidates": [
+      {
+        "license": "MIT",
+        "name": "example-skill"
+      }
+    ]
+  },
+  "status": "ok"
+}

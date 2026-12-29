@@ -1,0 +1,12 @@
+{
+  "component": "MEM-04",
+  "outputs": {
+    "needs_approval": true,
+    "proposal": {
+      "canonical_patch": "example",
+      "execution_path": "example",
+      "trigger_row": "example"
+    }
+  },
+  "status": "ok"
+}

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "escalate": {
+      "type": "boolean"
+    },
+    "next_action": {
+      "type": "string"
+    },
+    "root_cause": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "root_cause",
+    "escalate",
+    "next_action"
+  ],
+  "title": "MEM-03 output",
+  "type": "object"
+}

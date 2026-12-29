@@ -1,0 +1,204 @@
+{
+  "effect_states": [
+    "intent",
+    "dispatching",
+    "unknown",
+    "confirmed",
+    "failed"
+  ],
+  "effect_transitions": {
+    "confirmed": {
+      "confirmed": false,
+      "dispatching": false,
+      "failed": false,
+      "intent": false,
+      "unknown": false
+    },
+    "dispatching": {
+      "confirmed": true,
+      "dispatching": false,
+      "failed": true,
+      "intent": false,
+      "unknown": true
+    },
+    "failed": {
+      "confirmed": false,
+      "dispatching": false,
+      "failed": false,
+      "intent": false,
+      "unknown": false
+    },
+    "intent": {
+      "confirmed": false,
+      "dispatching": true,
+      "failed": true,
+      "intent": false,
+      "unknown": false
+    },
+    "unknown": {
+      "confirmed": true,
+      "dispatching": false,
+      "failed": true,
+      "intent": false,
+      "unknown": false
+    }
+  },
+  "step_states": [
+    "planned",
+    "claimed",
+    "executing",
+    "verifying",
+    "verified",
+    "applied",
+    "failed",
+    "retry_wait",
+    "unknown",
+    "reconciling",
+    "blocked"
+  ],
+  "step_transitions": {
+    "applied": {
+      "applied": false,
+      "blocked": false,
+      "claimed": false,
+      "executing": false,
+      "failed": false,
+      "planned": false,
+      "reconciling": false,
+      "retry_wait": false,
+      "unknown": false,
+      "verified": false,
+      "verifying": false
+    },
+    "blocked": {
+      "applied": false,
+      "blocked": false,
+      "claimed": false,
+      "executing": false,
+      "failed": false,
+      "planned": true,
+      "reconciling": false,
+      "retry_wait": false,
+      "unknown": false,
+      "verified": false,
+      "verifying": false
+    },
+    "claimed": {
+      "applied": false,
+      "blocked": true,
+      "claimed": false,
+      "executing": true,
+      "failed": true,
+      "planned": true,
+      "reconciling": false,
+      "retry_wait": false,
+      "unknown": false,
+      "verified": false,
+      "verifying": false
+    },
+    "executing": {
+      "applied": false,
+      "blocked": true,
+      "claimed": false,
+      "executing": false,
+      "failed": true,
+      "planned": false,
+      "reconciling": false,
+      "retry_wait": false,
+      "unknown": true,
+      "verified": false,
+      "verifying": true
+    },
+    "failed": {
+      "applied": false,
+      "blocked": true,
+      "claimed": false,
+      "executing": false,
+      "failed": false,
+      "planned": false,
+      "reconciling": false,
+      "retry_wait": true,
+      "unknown": false,
+      "verified": false,
+      "verifying": false
+    },
+    "planned": {
+      "applied": false,
+      "blocked": true,
+      "claimed": true,
+      "executing": false,
+      "failed": true,
+      "planned": false,
+      "reconciling": false,
+      "retry_wait": false,
+      "unknown": false,
+      "verified": false,
+      "verifying": false
+    },
+    "reconciling": {
+      "applied": false,
+      "blocked": true,
+      "claimed": false,
+      "executing": false,
+      "failed": true,
+      "planned": false,
+      "reconciling": false,
+      "retry_wait": false,
+      "unknown": true,
+      "verified": false,
+      "verifying": true
+    },
+    "retry_wait": {
+      "applied": false,
+      "blocked": true,
+      "claimed": true,
+      "executing": false,
+      "failed": false,
+      "planned": false,
+      "reconciling": false,
+      "retry_wait": false,
+      "unknown": false,
+      "verified": false,
+      "verifying": false
+    },
+    "unknown": {
+      "applied": false,
+      "blocked": false,
+      "claimed": false,
+      "executing": false,
+      "failed": false,
+      "planned": false,
+      "reconciling": true,
+      "retry_wait": false,
+      "unknown": false,
+      "verified": false,
+      "verifying": false
+    },
+    "verified": {
+      "applied": true,
+      "blocked": true,
+      "claimed": false,
+      "executing": false,
+      "failed": false,
+      "planned": false,
+      "reconciling": false,
+      "retry_wait": false,
+      "unknown": false,
+      "verified": false,
+      "verifying": false
+    },
+    "verifying": {
+      "applied": false,
+      "blocked": true,
+      "claimed": false,
+      "executing": false,
+      "failed": true,
+      "planned": false,
+      "reconciling": false,
+      "retry_wait": false,
+      "unknown": true,
+      "verified": true,
+      "verifying": false
+    }
+  }
+}

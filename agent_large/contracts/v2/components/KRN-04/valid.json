@@ -1,0 +1,11 @@
+{
+  "candidates": [
+    {
+      "deadline_days": 3,
+      "task_id": "task-example-1"
+    }
+  ],
+  "resource_budget": {
+    "core_hours": 4
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "chain": [
+    "primary",
+    "fallback"
+  ],
+  "prompt_ref": "prompt-example-1"
+}

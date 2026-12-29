@@ -1,0 +1,8 @@
+{
+  "component": "AIR-03",
+  "outputs": {
+    "consensus": "adopt-with-conditions",
+    "transcript_ref": "dialogue-example-1"
+  },
+  "status": "ok"
+}

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "failed_cases": {
+      "type": "integer"
+    },
+    "passed_cases": {
+      "type": "integer"
+    },
+    "promotable": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "passed_cases",
+    "failed_cases",
+    "promotable"
+  ],
+  "title": "VRF-03 output",
+  "type": "object"
+}

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "revision": {
+      "type": "integer"
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "state": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "run_id",
+    "state",
+    "revision"
+  ],
+  "title": "KRN-01 output",
+  "type": "object"
+}

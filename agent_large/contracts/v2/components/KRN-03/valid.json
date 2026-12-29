@@ -1,0 +1,7 @@
+{
+  "constraints": {
+    "max_parallel": 3
+  },
+  "deadline": "2030-02-01",
+  "goal_id": "goal-example-1"
+}

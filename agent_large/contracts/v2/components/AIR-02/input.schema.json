@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "pool_id": {
+      "type": "string"
+    },
+    "requested_units": {
+      "type": "integer"
+    }
+  },
+  "required": [
+    "pool_id",
+    "requested_units"
+  ],
+  "title": "AIR-02 input",
+  "type": "object"
+}

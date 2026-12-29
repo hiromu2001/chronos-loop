@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "confidence": {
+      "type": "number"
+    },
+    "needs_confirmation": {
+      "type": "boolean"
+    },
+    "record": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "record",
+    "confidence",
+    "needs_confirmation"
+  ],
+  "title": "OBS-04 output",
+  "type": "object"
+}

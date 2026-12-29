@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "answer_ref": {
+      "type": "string"
+    },
+    "chosen_route": {
+      "type": "string"
+    },
+    "fallback_used": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "chosen_route",
+    "answer_ref",
+    "fallback_used"
+  ],
+  "title": "AIR-01 output",
+  "type": "object"
+}

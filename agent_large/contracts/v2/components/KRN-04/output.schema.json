@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "ranked_task_ids": {
+      "type": "array"
+    },
+    "scores": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "ranked_task_ids",
+    "scores"
+  ],
+  "title": "KRN-04 output",
+  "type": "object"
+}

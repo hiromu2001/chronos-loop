@@ -1,0 +1,6 @@
+{
+  "input_version": "0000000000000000000000000000000000000000000000000000000000000000",
+  "step": "collect",
+  "task_id": "task-example-1",
+  "to_state": "claimed"
+}

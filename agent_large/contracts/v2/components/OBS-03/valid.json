@@ -1,0 +1,10 @@
+{
+  "now_utc": "2030-01-01T15:00:00Z",
+  "pending_events": [
+    "event-example-1"
+  ],
+  "quiet_window": {
+    "end": "06:00",
+    "start": "22:00"
+  }
+}

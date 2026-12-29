@@ -1,0 +1,80 @@
+# 目的　全28部品を1つずつ割り当て、7分野の実行契約を固定する
+# 背景　既存H04の状態名を継承し、旧入力版は書き換えない
+# 材料　ops/harness/ledger.py と schema.sql、架空データ
+# 生成物: contracts/generate_v2.py が正本。手で編集しない
+version: 2
+domains: [research, study, routine, schedule, dev, hobby, career]
+
+owners:
+  "01": [KRN-01]
+  "02": [KRN-02, KRN-05]
+  "03": [AIR-01, AIR-02, AIR-03]
+  "04": [OBS-01, OBS-04]
+  "05": [KRN-03, KRN-04, OBS-02]
+  "06": [OBS-03]
+  "07": [SAF-01, SAF-02]
+  "08": [SKL-01, SKL-02, SKL-03]
+  "09": [UIX-01]
+  "10": [PUB-01]
+  "14": [VRF-01, VRF-02, VRF-03, VRF-04]
+  "15": [MEM-01, MEM-02, MEM-03, MEM-04]
+  "16": [DOM-01]
+
+components: [AIR-01, AIR-02, AIR-03, DOM-01, KRN-01, KRN-02, KRN-03, KRN-04, KRN-05, MEM-01, MEM-02, MEM-03, MEM-04, OBS-01, OBS-02, OBS-03, OBS-04, PUB-01, SAF-01, SAF-02, SKL-01, SKL-02, SKL-03, UIX-01, VRF-01, VRF-02, VRF-03, VRF-04]
+
+# 出力　契約・実行記録・証拠の各識別子
+run_key: [domain, task_id, step, input_version]
+effect_key: [scope, target, operation, occurrence_id]
+fence:
+  - lineage
+  - task_epoch
+  - resource_epoch
+  - owner_id
+  - revision
+  - stop_generation
+evidence:
+  - run_id
+  - attempt_no
+  - input_version
+  - spec_hash
+  - kind
+  - artifact_ref
+  - sha256
+  - bytes
+  - verifier_version
+  - verdict
+common_event_required:
+  - contract_version
+  - event_id
+  - parent_event_id
+  - goal_id
+  - domain
+  - task_id
+  - step
+  - input_version
+  - occurred_at_utc
+  - observed_at_utc
+  - classification
+  - content_ref
+  - content_sha256
+component_contract_files:
+  - input.schema.json
+  - output.schema.json
+  - valid.json
+  - invalid.json
+  - expected.json
+  - errors.json
+  - mock.py
+
+# 制約　今夜の実行権限。記載のない操作は拒否
+allow:
+  - local_compute
+  - isolated_write
+  - local_verify
+  - local_render
+  - offline_replay
+
+max_attempts_per_cause: 3
+max_depth: 6
+external_send: false
+production_activation: false

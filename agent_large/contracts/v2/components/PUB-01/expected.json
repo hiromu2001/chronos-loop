@@ -1,0 +1,9 @@
+{
+  "component": "PUB-01",
+  "outputs": {
+    "clean": true,
+    "findings": [],
+    "published": false
+  },
+  "status": "ok"
+}

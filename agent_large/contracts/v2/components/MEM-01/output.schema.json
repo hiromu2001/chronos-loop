@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "revision": {
+      "type": "integer"
+    },
+    "stored": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "stored",
+    "revision"
+  ],
+  "title": "MEM-01 output",
+  "type": "object"
+}

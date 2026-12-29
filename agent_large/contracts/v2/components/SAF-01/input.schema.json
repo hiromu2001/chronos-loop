@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "operation": {
+      "type": "string"
+    },
+    "payload_sha256": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "operation",
+    "payload_sha256"
+  ],
+  "title": "SAF-01 input",
+  "type": "object"
+}

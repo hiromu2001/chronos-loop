@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "deferred_events": {
+      "type": "array"
+    },
+    "notify_now": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "notify_now",
+    "deferred_events"
+  ],
+  "title": "OBS-03 output",
+  "type": "object"
+}

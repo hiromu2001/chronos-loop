@@ -1,0 +1,10 @@
+{
+  "component": "DOM-01",
+  "outputs": {
+    "domain": "dev",
+    "next_steps": [
+      "step-example-1"
+    ]
+  },
+  "status": "ok"
+}

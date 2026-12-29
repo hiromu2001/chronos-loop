@@ -1,0 +1,13 @@
+{
+  "component": "KRN-03",
+  "outputs": {
+    "ready_steps": [
+      "step-a"
+    ],
+    "steps": [
+      "step-a",
+      "step-b"
+    ]
+  },
+  "status": "ok"
+}

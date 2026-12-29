@@ -1,0 +1,8 @@
+{
+  "component": "KRN-05",
+  "outputs": {
+    "deduplicated": false,
+    "status": "confirmed"
+  },
+  "status": "ok"
+}

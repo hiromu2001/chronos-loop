@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "epoch": {
+      "type": "integer"
+    },
+    "expires_at": {
+      "type": "string"
+    },
+    "lease_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "lease_id",
+    "epoch",
+    "expires_at"
+  ],
+  "title": "KRN-02 output",
+  "type": "object"
+}

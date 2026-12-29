@@ -1,0 +1,7 @@
+{
+  "branches": [
+    "branch-a",
+    "branch-b"
+  ],
+  "wait_reason": "blocked-judge"
+}

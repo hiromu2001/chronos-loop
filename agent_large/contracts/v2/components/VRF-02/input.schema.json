@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "candidate": {
+      "type": "object"
+    },
+    "domain": {
+      "type": "string"
+    },
+    "rules_version": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "domain",
+    "candidate",
+    "rules_version"
+  ],
+  "title": "VRF-02 input",
+  "type": "object"
+}

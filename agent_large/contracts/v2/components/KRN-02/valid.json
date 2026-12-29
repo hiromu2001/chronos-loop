@@ -1,0 +1,5 @@
+{
+  "owner_id": "worker-a",
+  "resource": "resource-example",
+  "ttl_seconds": 300
+}

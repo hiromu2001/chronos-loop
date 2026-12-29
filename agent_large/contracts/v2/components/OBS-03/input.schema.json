@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "now_utc": {
+      "type": "string"
+    },
+    "pending_events": {
+      "type": "array"
+    },
+    "quiet_window": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "now_utc",
+    "quiet_window",
+    "pending_events"
+  ],
+  "title": "OBS-03 input",
+  "type": "object"
+}

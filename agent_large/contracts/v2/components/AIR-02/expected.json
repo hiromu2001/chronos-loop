@@ -1,0 +1,9 @@
+{
+  "component": "AIR-02",
+  "outputs": {
+    "exhausted": false,
+    "remaining_units": 90,
+    "reserved_units": 10
+  },
+  "status": "ok"
+}

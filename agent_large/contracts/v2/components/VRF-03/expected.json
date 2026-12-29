@@ -1,0 +1,9 @@
+{
+  "component": "VRF-03",
+  "outputs": {
+    "failed_cases": 0,
+    "passed_cases": 2,
+    "promotable": true
+  },
+  "status": "ok"
+}
