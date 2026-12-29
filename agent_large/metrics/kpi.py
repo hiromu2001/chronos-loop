@@ -56,7 +56,7 @@ class KpiReport:
 
 
 def aggregate_kpi(
-    classifications: Iterable[Classification] = (),
+    classifications: Iterable[Classification] | None = None,
     *,
     observation_days: Optional[float] = None,
     baseline_nudges_per_day: Optional[float] = None,
@@ -67,12 +67,15 @@ def aggregate_kpi(
     start_latencies_sec: Sequence[float] = (),
     safety_counters: Optional[dict[str, int]] = None,
 ) -> KpiReport:
-    counts = count_nudges(classifications)
+    # classifications=None は入力ログなし（未測定）。[] は観測済みで0件。
+    measured_nudges = classifications is not None
+    counts = count_nudges(classifications or ())
     metrics: list[Metric] = []
 
     # --- 催促: 絶対件数が主指標 ---
-    metrics.append(Metric("催促発言数(絶対件数)", counts.total, "件"))
-    if observation_days and observation_days > 0:
+    metrics.append(Metric("催促発言数(絶対件数)",
+                          counts.total if measured_nudges else None, "件"))
+    if measured_nudges and observation_days and observation_days > 0:
         per_day = counts.total / observation_days
         metrics.append(Metric("催促発言数/日", per_day, "件/日"))
     else:
@@ -81,12 +84,15 @@ def aggregate_kpi(
 
     if baseline_nudges_per_day is None or per_day is None:
         metrics.append(Metric("催促削減率", None, "%"))
+        metrics.append(Metric("催促ゼロ維持", None, ""))
     elif baseline_nudges_per_day == 0:
-        # 基準ゼロはゼロ維持で評価: 維持できていれば100%、増えたら0%。
-        metrics.append(Metric("催促削減率", 100.0 if per_day == 0 else 0.0, "%"))
+        # 分母0の削減率は未定義。「ゼロを維持」を別指標で示す。
+        metrics.append(Metric("催促削減率", None, "%"))
+        metrics.append(Metric("催促ゼロ維持", 1.0 if per_day == 0 else 0.0, ""))
     else:
         metrics.append(Metric(
             "催促削減率", (1 - per_day / baseline_nudges_per_day) * 100, "%"))
+        metrics.append(Metric("催促ゼロ維持", None, ""))
 
     # --- 夜間成果: 直近7夜平均・ゼロ成果の夜数・採用率 ---
     if nightly_counted:
@@ -102,13 +108,18 @@ def aggregate_kpi(
     counted = {v.outcome_id for v in verdicts if v.counted}
     eligible = adopted = 0
     if now is not None:
+        seen_ids: set[str] = set()
         for o in outcomes:
+            # 同じ成果の再生成・再提示を新しい成果として数えない。
+            if o.outcome_id in seen_ids:
+                continue
+            seen_ids.add(o.outcome_id)
             if o.outcome_id not in counted or o.presented_at is None:
                 continue
             if now - o.presented_at < timedelta(days=7):
                 continue            # 提示から7日未満は分母に入れない
             eligible += 1
-            if o.adopted and o.adoption_evidence:
+            if o.adopted is True and o.adoption_evidence is True:
                 adopted += 1
     metrics.append(Metric("夜間成果の採用率",
                           (adopted / eligible * 100) if eligible else None, "%"))

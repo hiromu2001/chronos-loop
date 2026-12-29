@@ -13,6 +13,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import re
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
@@ -21,6 +22,7 @@ from typing import Any, Iterable, Optional, Sequence
 from ..contracts.types import Evidence, canonical, sha256_hex
 
 VERIFIED, HELD, FAILED = "verified", "held", "failed"
+VERIFIER_VERSION = "evidence-v2"  # 非有限値・非標準JSON定数を拒否する版
 
 
 @dataclass
@@ -88,9 +90,9 @@ class VerificationResult:
 _TYPE_CHECKS = {
     "int": lambda v: isinstance(v, int) and not isinstance(v, bool),
     "float": lambda v: (isinstance(v, (int, float))
-                        and not isinstance(v, bool)),
+                        and not isinstance(v, bool) and math.isfinite(v)),
     "number": lambda v: (isinstance(v, (int, float))
-                         and not isinstance(v, bool)),
+                         and not isinstance(v, bool) and math.isfinite(v)),
     "str": lambda v: isinstance(v, str),
     "bool": lambda v: isinstance(v, bool),
     "list": lambda v: isinstance(v, list),
@@ -149,6 +151,9 @@ def validate_schema(data: Any, schema: dict, path: str = "$") -> list:
                 f"actual={type(data).__name__}")
             return violations  # 型が違えば配下は検査しない
 
+    if isinstance(data, float) and not math.isfinite(data):
+        add("SCHEMA_NON_FINITE", f"{path} が非有限値 (NaN/Infinity)")
+        return violations
     if "enum" in schema and data not in schema["enum"]:
         add("SCHEMA_ENUM", f"{path} が許容値集合にない", f"actual={data!r}")
     if isinstance(data, (int, float)) and not isinstance(data, bool):
@@ -317,10 +322,25 @@ class EvidenceVerifier:
 
     @staticmethod
     def _check_json(spec, text, fail, violations):
+        def _reject_constant(name):
+            raise ValueError(f"non-standard JSON constant: {name}")
         try:
-            data = json.loads(text)
-        except json.JSONDecodeError as exc:
+            # NaN/Infinity/-Infinity は非標準定数として拒否する。
+            # 1e999 のような範囲外指数は inf になるため下で有限性も検査する。
+            data = json.loads(text, parse_constant=_reject_constant)
+        except (json.JSONDecodeError, ValueError) as exc:
             fail("JSON_PARSE", "JSONとして解析できない", str(exc))
+            return
+        def _finite(obj):
+            if isinstance(obj, float):
+                return math.isfinite(obj)
+            if isinstance(obj, dict):
+                return all(_finite(v) for v in obj.values())
+            if isinstance(obj, list):
+                return all(_finite(v) for v in obj)
+            return True
+        if not _finite(data):
+            fail("JSON_NON_FINITE", "JSONに非有限値 (NaN/Infinity) が含まれる")
             return
         for key in spec.required_keys:
             if not isinstance(data, dict) or key not in data:

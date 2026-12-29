@@ -257,7 +257,7 @@ class OwnershipCheckTest(unittest.TestCase):
         self.assertEqual(
             check_changed_paths("13", [
                 "agent_large/integration/ownership.py",
-                "tests/agent_large/test_integration_contracts.py"]), [])
+                "tests/test_integration_contracts.py"]), [])
         self.assertEqual(
             check_changed_paths("00", [
                 "agent_large/contracts/v2/manifest.yaml",

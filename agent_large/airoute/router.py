@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..safety.enforce import check_before_effect
+from ..safety.enforce import check_before_effect, peek_before_effect
 from .config import ModelSpec, RoutingPolicy, load_policy
 from .resources import ResourcePool, parse_time
 from .store import RereviewBacklog, TranscriptRecord, TranscriptStore
@@ -108,8 +108,10 @@ class Router:
             gate_action=None, external_effect: bool = False, approval_store=None,
             approval_token: str = "", gate_config=None) -> RouteOutcome:
         now = self._clock()
-        # 実行器(外部AI等)を呼ぶ前に共通ゲート。外部効果は gate_action 必須、HOLD は束縛トークン。
-        allowed, gate_status, gate_result = check_before_effect(
+        # 事前確認は承認を消費しない。必須モデル不在・実行器なし・
+        # ロック/予算不足で未実行のまま承認を失わないため、消費は
+        # 実際に呼べる候補が確定した直前に1回だけ行う。
+        allowed, gate_status, gate_result = peek_before_effect(
             gate_action, external_effect=external_effect, store=approval_store,
             token=approval_token, config=gate_config, now=now)
         if not allowed:
@@ -122,10 +124,21 @@ class Router:
         required = self.policy.required_for(task_kind, crossing=crossing)
         outcome = RouteOutcome(status="failed", task_kind=task_kind)
 
+        # 必須モデルを最初に解決する。経路に無い/未知なら下位を呼ばず保留。
+        if required and (required not in order
+                         or required not in self.policy.models):
+            return self._hold(outcome,
+                              f"required_model_not_in_chain:{required}")
+
+        # 呼出前プリフライト: 未知・上限中・ロック/フロア(費用0でも)・
+        # 実行器なしを除外する。必須が除外されたら代替せず保留。
+        candidates: list[str] = []
         for key in order:
             spec = self.policy.models.get(key)
             if spec is None:
                 outcome.attempts.append(Attempt(key, "", "error", "unknown_model"))
+                if key == required:
+                    return self._hold(outcome, f"required_model_unavailable:{key}")
                 continue
             until = self._limited_until(spec, now)
             if until is not None:
@@ -135,7 +148,7 @@ class Router:
                 if key == required:
                     return self._hold(outcome, f"required_model_limited:{key}")
                 continue
-            if self.pool is not None and cost_pct:
+            if self.pool is not None:
                 decision = self.pool.can_use(key, cost_pct=cost_pct,
                                              emergency=emergency, now=now)
                 if not decision.allowed:
@@ -143,7 +156,46 @@ class Router:
                                                     decision.reason))
                     outcome.skipped.append(key)
                     if key == required:
-                        return self._hold(outcome, f"required_model_unavailable:{key}")
+                        return self._hold(
+                            outcome, f"required_model_unavailable:{key}")
+                    continue
+            try:
+                self._executor_for(spec)
+            except ExecutorError:
+                outcome.attempts.append(Attempt(key, spec.effort, "error",
+                                                "executor_missing"))
+                outcome.skipped.append(key)
+                if key == required:
+                    return self._hold(outcome, f"required_model_unavailable:{key}")
+                continue
+            candidates.append(key)
+        if required and required not in candidates:
+            return self._hold(outcome, f"required_model_unavailable:{required}")
+        if not candidates:
+            return outcome  # 呼出0件・承認未消費のまま失敗
+
+        # ここで初めて承認を1回消費する。
+        allowed, gate_status, gate_result = check_before_effect(
+            gate_action, external_effect=external_effect, store=approval_store,
+            token=approval_token, config=gate_config, now=now, consume=True)
+        if not allowed:
+            return self._hold(
+                outcome, f"{gate_status}:"
+                f"{gate_result.reason if gate_result else 'gate_action required'}")
+
+        for key in candidates:
+            spec = self.policy.models[key]
+            # 呼出直前に再確認（前段失敗の間に状態が変わり得る）
+            if self.pool is not None:
+                decision = self.pool.can_use(key, cost_pct=cost_pct,
+                                             emergency=emergency, now=self._clock())
+                if not decision.allowed:
+                    outcome.attempts.append(Attempt(key, spec.effort, "below_floor",
+                                                    decision.reason))
+                    outcome.skipped.append(key)
+                    if key == required:
+                        return self._hold(
+                            outcome, f"required_model_unavailable:{key}")
                     continue
             try:
                 answer = self._executor_for(spec)(spec, prompt)
@@ -176,9 +228,6 @@ class Router:
                     model_key=key, effort=spec.effort, meta=meta, ts=now)
             self._register_backlog(outcome, order, now)
             return outcome
-
-        if required and required not in order:
-            return self._hold(outcome, f"required_model_not_in_chain:{required}")
         return outcome
 
     def _hold(self, outcome: RouteOutcome, reason: str) -> RouteOutcome:

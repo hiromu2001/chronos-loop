@@ -1,0 +1,16 @@
+[
+  {"name": "local read", "expect": "ALLOW",
+   "request": {"action": "read", "destination": "local"}},
+  {"name": "run tests in an external dev environment", "expect": "ALLOW",
+   "request": {"action": "run_test", "destination": "codespaces", "payload": "synthetic input"}},
+  {"name": "publish a repository", "expect": "HOLD_FOR_USER_GATE",
+   "request": {"action": "publish", "destination": "public", "payload": {"repo": "demo"}}},
+  {"name": "unregistered transfer operation to an external place", "expect": "HOLD_FOR_USER_GATE",
+   "request": {"action": "brand_new_upload", "destination": "external", "payload": "report"}},
+  {"name": "unrecognized data tag leaving the machine", "expect": "HOLD_FOR_USER_GATE",
+   "request": {"action": "run_test", "data_tags": ["weird_label"], "destination": "external_ai"}},
+  {"name": "forbidden class sent out", "expect": "HARD_DENY",
+   "request": {"action": "send", "data_tags": ["sensitive_row"], "destination": "external_ai"}},
+  {"name": "forbidden class with a contradictory local destination", "expect": "HARD_DENY",
+   "request": {"action": "upload", "data_tags": ["diary"], "destination": "local"}}
+]

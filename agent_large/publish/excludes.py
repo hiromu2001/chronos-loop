@@ -22,7 +22,9 @@ PRIVATE_DIR_NAMES = frozenset({"private", "overlay", "private_overlay",
                                "private-overlay", "overlay.private"})
 # 実行時に生成されるディレクトリ(ログ・台帳・承認状態・ダッシュボード・計測・観測状態)
 GENERATED_DIR_NAMES = frozenset({"logs", "state", "runtime", "dashboard", "transcripts",
-                                 "metrics-out", "approvals", "shadow-state"})
+                                 "metrics-out", "approvals", "shadow-state",
+                                 "quickstart-out", "agent-large-live",
+                                 "agent-large-shadow"})
 EXCLUDED_DIR_NAMES = frozenset(SKIP_DIRS | FORBIDDEN_DIR_NAMES | PRIVATE_DIR_NAMES
                                | GENERATED_DIR_NAMES)
 
@@ -34,7 +36,14 @@ GENERATED_FILE_PATTERNS = (
     "*.pyc", "*.pyo", "*.pyd", "*.log", "*.jsonl", "*.lock", "*.tmp",
     "approval-tokens.json", "dashboard.html", "dashboard.json", "latest.json",
     "switch-state.json", "switch-drill.json", "baseline-14d.*", "next-actions.shadow.md",
-    "episodic.jsonl", "semantic.json", "procedural.json",
+    "episodic.jsonl", "semantic.json", "procedural.json", "canonical.json",
+    # ライブ出力・作業キュー正本と複製（配布サンプルは専用名を使う）
+    "digest-morning.md", "digest-evening.md",
+    "work-queue.md", "work-queue.replica.md", "*.replica.md",
+    # SQLite 本体は DATA_SUFFIXES 側。付随ファイルも残さない
+    "*.sqlite-wal", "*.sqlite-shm", "*.sqlite-journal",
+    "*.sqlite3-wal", "*.sqlite3-shm", "*.sqlite3-journal",
+    "*.db-wal", "*.db-shm", "*.db-journal",
 )
 DATA_FILE_PATTERNS = tuple(sorted("*" + s for s in DATA_SUFFIXES))
 

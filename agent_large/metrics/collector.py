@@ -1,10 +1,10 @@
 """INIT-11 評価計測の開始・継続: 実キュー/台帳のスナップショットを追記式に記録する。
 
-原則（レビュー §15）:
+原則:
 - 絶対件数が主指標。催促発言は実会話ログが注入されるまで「未測定」のまま
   （0 と偽らない）。注入経路は aggregate_kpi(classifications=...)。
 - 記録は追記のみ（JSONL）。過去行は書き換えない。初回行が基準値（ベースライン）。
-- 実データ記録は Public Core の外（既定 ~/agent-workspace/agent-large-live/metrics/）。
+- 実データ記録は Public Core の外（既定: 実行ディレクトリ直下の agent-large-live/metrics/）。
 - 安全系カウンタは実測が注入された時だけ数える。ここでは台帳の成否不明効果数を
   実測値として記録し、危険な二重実行等の事故件数は未測定のままにする。
 """
@@ -19,54 +19,85 @@ from pathlib import Path
 from .kpi import aggregate_kpi
 
 CORE_DIR = Path(__file__).resolve().parents[1]
-DEFAULT_STATE = (Path.home() / "agent-workspace" / "agent-large-live"
-                 / "metrics" / "snapshots.jsonl")
-DEFAULT_QUEUE = Path.home() / "agent-workspace" / "work-queue.md"
+DEFAULT_STATE = Path("agent-large-live") / "metrics" / "snapshots.jsonl"
+DEFAULT_QUEUE = Path("work-queue.md")
 
 
-def snapshot(queue_path: str | Path = DEFAULT_QUEUE,
+def snapshot(queue_path: str | Path | None = None,
              ledger_db: str | Path | None = None,
-             now: float | None = None) -> dict:
-    """現在の実状態を1回分計測する（書き込みはしない）。"""
-    from ..ui.live import parse_work_queue
+             now: float | None = None,
+             **kpi_inputs) -> dict:
+    """現在の実状態を1回分計測する（書き込みはしない）。
 
+    出典の区別: queue_path/ledger_db の明示指定を尊重する。DBのみなら
+    キューを開かない。両方省略時だけ既定キューを参照する。両方指定時は
+    両方を記録して比較できるようにする。
+    kpi_inputs は aggregate_kpi への実測注入（classifications, outcomes,
+    verdicts, nightly_counted, baseline_nudges_per_day, observation_days,
+    start_latencies_sec, safety_counters）。未注入は未測定のまま。
+    """
+    from ..ui.live import parse_work_queue, read_ledger_snapshot
+
+    if queue_path is None and ledger_db is None:
+        queue_path = DEFAULT_QUEUE
     ts = float(time.time() if now is None else now)
-    tasks, warnings = parse_work_queue(Path(queue_path).read_text(encoding="utf-8"))
-    by_state: dict[str, int] = {}
-    by_domain: dict[str, int] = {}
-    for t in tasks:
-        by_state[t.state] = by_state.get(t.state, 0) + 1
-        by_domain[t.domain] = by_domain.get(t.domain, 0) + 1
     record: dict = {
         "ts": ts,
         "iso": datetime.fromtimestamp(ts, timezone.utc).isoformat(),
-        "source": {"queue": str(queue_path), "ledger_db": str(ledger_db) if ledger_db else None},
-        "queue": {"task_total": len(tasks), "by_state": by_state,
-                  "by_domain": by_domain, "parse_warnings": len(warnings)},
+        "source": {"queue": str(queue_path) if queue_path else None,
+                   "ledger_db": str(ledger_db) if ledger_db else None},
+        "queue": None,
         "ledger": None,
     }
-    if ledger_db:
-        from ..kernel import Ledger, TwoPhaseRunner
-
-        ledger = Ledger(str(ledger_db))
-        effects = TwoPhaseRunner(ledger).list_effects()
+    if queue_path is not None:
+        tasks, warnings = parse_work_queue(
+            Path(queue_path).read_text(encoding="utf-8"))
+        by_state: dict[str, int] = {}
+        by_domain: dict[str, int] = {}
+        for t in tasks:
+            by_state[t.state] = by_state.get(t.state, 0) + 1
+            by_domain[t.domain] = by_domain.get(t.domain, 0) + 1
+        record["queue"] = {
+            "task_total": len(tasks), "by_state": by_state,
+            "by_domain": by_domain, "parse_warnings": len(warnings),
+            "warnings": warnings,
+            "task_ids": sorted(t.task_id for t in tasks)}
+    if ledger_db is not None:
+        snap = read_ledger_snapshot(ledger_db)
+        effects = snap["effects"]
+        by_state = {}
+        by_domain = {}
+        for t in snap["tasks"]:
+            by_state[t["state"]] = by_state.get(t["state"], 0) + 1
+            domain = t["domain"] or "unknown"
+            by_domain[domain] = by_domain.get(domain, 0) + 1
         record["ledger"] = {
-            "revision": ledger.revision(),
-            "chain_ok": ledger.verify_chain()["ok"],
-            "task_total": len(ledger.list_tasks()),
+            "revision": snap["revision"],
+            "chain_ok": snap["chain_ok"],
+            "task_total": len(snap["tasks"]),
+            "by_state": by_state,
+            "by_domain": by_domain,
+            "task_ids": sorted(t["task_id"] for t in snap["tasks"]),
             "effects_by_status": {
-                s: sum(1 for e in effects if e["status"] == s)
-                for s in sorted({e["status"] for e in effects})},
+                st: sum(1 for e in effects if e["status"] == st)
+                for st in sorted({e["status"] for e in effects})},
             "unresolved_effects": sum(
-                1 for e in effects if e["status"] in ("intent", "unknown")),
+                1 for e in effects
+                if e["status"] in ("intent", "unknown", "dispatching")),
         }
-    # KPI: 催促・夜間成果・着手遅延は実入力が来るまで未測定（None）。
-    report = aggregate_kpi()
+    # KPI: 実測が注入されたものだけ数える。未注入は未測定（None）。
+    allowed = {"classifications", "observation_days",
+               "baseline_nudges_per_day", "nightly_counted", "outcomes",
+               "verdicts", "start_latencies_sec", "safety_counters"}
+    unknown = set(kpi_inputs) - allowed
+    if unknown:
+        raise TypeError(f"unknown kpi inputs: {sorted(unknown)}")
+    report = aggregate_kpi(
+        now=datetime.fromtimestamp(ts, timezone.utc), **kpi_inputs)
     record["kpi"] = {m.name: m.value for m in report.metrics}
-    # 実会話ログ未注入の催促絶対件数は 0 ではなく未測定（水増し・過小申告の両方を防ぐ）
-    record["kpi"]["催促発言数(絶対件数)"] = None
     record["kpi_unmeasured"] = sorted(
-        {m.name for m in report.metrics if not m.measured} | {"催促発言数(絶対件数)"})
+        m.name for m in report.metrics if not m.measured)
+    record["kpi_inputs_present"] = sorted(kpi_inputs)
     return record
 
 
@@ -95,21 +126,44 @@ def read_snapshots(state_path: str | Path = DEFAULT_STATE) -> list[dict]:
 
 
 def diff(baseline: dict, current: dict) -> dict:
-    """基準値との差分（絶対件数）。"""
+    """基準値との差分（絶対件数）。出典が変われば比較不能と示す。"""
+    def primary(rec: dict):
+        # 両方ある場合は台帳を正本とし、なければある方を使う。
+        return rec.get("ledger") or rec.get("queue")
+
+    def kind(rec: dict) -> str:
+        if rec.get("ledger") and rec.get("queue"):
+            return "both"
+        return "ledger" if rec.get("ledger") else "queue"
+
+    base, cur = primary(baseline), primary(current)
+    if base is None or cur is None or kind(baseline) != kind(current):
+        return {"comparable": False,
+                "reason": "source_changed",
+                "baseline_source": kind(baseline),
+                "current_source": kind(current),
+                "elapsed_days": round(
+                    (current["ts"] - baseline["ts"]) / 86400, 3)}
+
     def delta(a: dict, b: dict) -> dict:
         return {k: b.get(k, 0) - a.get(k, 0) for k in sorted(set(a) | set(b))}
 
     return {
+        "comparable": True,
+        "source": kind(current),
         "elapsed_days": round((current["ts"] - baseline["ts"]) / 86400, 3),
-        "task_total_delta": current["queue"]["task_total"] - baseline["queue"]["task_total"],
-        "by_state_delta": delta(baseline["queue"]["by_state"], current["queue"]["by_state"]),
-        "by_domain_delta": delta(baseline["queue"]["by_domain"], current["queue"]["by_domain"]),
+        "task_total_delta": cur["task_total"] - base["task_total"],
+        "by_state_delta": delta(base.get("by_state", {}),
+                                cur.get("by_state", {})),
+        "by_domain_delta": delta(base.get("by_domain", {}),
+                                 cur.get("by_domain", {})),
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="評価計測スナップショット記録（追記のみ）")
-    ap.add_argument("--queue", default=str(DEFAULT_QUEUE))
+    ap.add_argument("--queue", default=None,
+                    help="未指定かつ台帳指定時はキューを開かない")
     ap.add_argument("--ledger-db", default=None)
     ap.add_argument("--state", default=str(DEFAULT_STATE))
     args = ap.parse_args(argv)

@@ -1,7 +1,7 @@
 import hashlib, unittest
 from agent_large.skill import (SkillCandidate, CandidateLedger, generate_search_queries,
     audit_source, FetchPlan, verify_fetched_bytes, SandboxTester, SkillRegistry,
-    bwrap_available)
+    bwrap_available, probe_isolation)
 from agent_large.contracts.types import GATE_ALLOW, GATE_HOLD, GATE_DENY
 
 SHA = "a" * 40
@@ -232,6 +232,14 @@ class TestPipelineUnits(unittest.TestCase):
         audits = {p: audit_source(s, "MIT", ("fs:tmp",))
                   for p, s in files.items()}
         ha = audit_source(harness, "MIT", ("fs:tmp",))
+        # bwrap の有無ではなく実隔離を実測する。隔離できない環境では
+        # 格下げ実行せず拒否を確認し、正常系は未検証として skip に分ける。
+        probe = probe_isolation()
+        if not probe["available"]:
+            res = SandboxTester().run_files(files, harness, audits, ha)
+            self.assertFalse(res.passed)
+            self.assertEqual(res.isolation, "refused")
+            self.skipTest(f"実隔離不可のため正常系未検証: {probe['reason']}")
         res = SandboxTester().run_files(files, harness, audits, ha)
         self.assertTrue(res.passed, res.stderr)
         self.assertIn("5", res.stdout)

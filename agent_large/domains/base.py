@@ -83,6 +83,32 @@ def require_number(raw: Mapping[str, Any], key: str, *, required: bool = False,
     return v
 
 
+def require_bool(raw: Mapping[str, Any], key: str, *,
+                 default: bool | None = None) -> bool | None:
+    """真偽値は type(value) is bool のときだけ受け付ける。
+
+    "false" のような文字列・数値・欠測を肯定扱いしない。欠測/None は
+    default（既定 None=不明）を返し、許可条件を成立させない。
+    """
+    if key not in raw or raw[key] is None:
+        return default
+    v = raw[key]
+    if type(v) is not bool:
+        raise ValueError(f"metric must be a boolean: {key}")
+    return v
+
+
+def require_count(raw: Mapping[str, Any], key: str, *,
+                  required: bool = False, minimum: int = 0) -> float | None:
+    """件数は負数・小数・真偽値・非有限値を拒否する。欠測は None。"""
+    v = require_number(raw, key, required=required, minimum=minimum)
+    if v is None:
+        return None
+    if not float(v).is_integer():
+        raise ValueError(f"metric must be an integer count: {key}")
+    return v
+
+
 @dataclass(frozen=True)
 class Observation:
     """正規化済み観測。metrics は数値のみ、fields は分野固有の構造化入力。"""

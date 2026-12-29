@@ -1,4 +1,4 @@
-"""CLI: python3 -m agent_large.prodshadow {cycle|baseline|drill|all}
+"""CLI: python3 -m agent_large.prodshadow {cycle|baseline|drill|demo|all}
 
 書込み先は状態Dir（既定 ops/agent-large-shadow/）のみ。
 """
@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ..bridge import DualWriteError, IsolatedSwitch, StaleGenerationError
 from .baseline import build_baseline, render_baseline_md
-from .runner import run_cycle
+from .runner import ShadowPreflightError, preflight_shadow, run_cycle, run_demo
 
 
 def drill(state_dir: Path, queue_bytes: bytes) -> dict:
@@ -41,15 +41,35 @@ def drill(state_dir: Path, queue_bytes: bytes) -> dict:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=("cycle", "baseline", "drill", "all"))
-    ap.add_argument("--ops", default=str(Path.home() / "agent-workspace"))
+    ap.add_argument("cmd", choices=("cycle", "baseline", "drill", "demo", "all"))
+    ap.add_argument("--ops", default=str(Path.home() / "agent-workspace"),
+                    help="既存運用環境のルート（cycle/drill/baseline 用）")
     ap.add_argument("--state", default=None)
-    ap.add_argument("--end", default="2030-01-15")
+    ap.add_argument("--end", default=None,
+                    help="省略時は実行日（ローカルTZ）")
     a = ap.parse_args(argv)
     ops = Path(a.ops)
     state = Path(a.state) if a.state else ops / "agent-large-shadow"
-    state.mkdir(parents=True, exist_ok=True)
     out: dict = {}
+    if a.cmd == "demo":
+        # 新規導入デモ: 固定入力と既知の期待値。旧運用環境に依存しない。
+        result = run_demo(state)
+        print(f"SHADOW_DEMO ok={int(result['ok'])} "
+              f"matched={result['matched']}/{result['total']}")
+        return 0 if result["ok"] else 1
+    if a.cmd in ("cycle", "all"):
+        # 前提不足は複製・状態作成の前に、対応方法付きで止める。
+        try:
+            preflight_shadow(ops)
+        except ShadowPreflightError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    if a.cmd in ("drill", "all") and not (ops / "work-queue.md").is_file():
+        print(f"error: 作業キューがありません: {ops / 'work-queue.md'}。"
+              "対応: 既存運用環境のルートを --ops で指定してください",
+              file=sys.stderr)
+        return 2
+    state.mkdir(parents=True, exist_ok=True)
     if a.cmd in ("cycle", "all"):
         result = run_cycle(ops, state)
         out["cycle"] = result.render()
@@ -63,7 +83,7 @@ def main(argv=None) -> int:
               f"->{d['rollback_generation']} rejected={d['rejected']}")
     if a.cmd in ("baseline", "all"):
         b = build_baseline(ops, Path.home(),
-                           dt.date.fromisoformat(a.end))
+                           dt.date.fromisoformat(a.end) if a.end else None)
         (state / "baseline-14d.json").write_text(
             json.dumps(b, ensure_ascii=False, indent=2, default=str),
             encoding="utf-8")

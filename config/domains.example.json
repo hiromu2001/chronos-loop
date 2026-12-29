@@ -10,7 +10,7 @@
     {"id": "schedule", "label": "予定", "description": "Calendar, fixed events, and time blocks.",
      "thresholds": {"min_block_minutes": 30, "min_sleep_minutes": 420}},
     {"id": "dev", "label": "個人開発", "description": "Personal software projects.",
-     "thresholds": {"notify_threshold": 0.8, "budget": 10}},
+     "thresholds": {}},
     {"id": "hobby", "label": "趣味", "description": "Creative and leisure activities.",
      "thresholds": {"budget": 5}},
     {"id": "career", "label": "キャリア", "description": "Applications, interviews, and skill levels.",

@@ -151,8 +151,10 @@ class TestKillRecovery(unittest.TestCase):
                         # 成否不明は再実行せず照合要求になる
                         self.assertIn(result["status"], ("needs_reconcile", "unknown"))
                         self.assertEqual(calls, [])
-                        rec = runner.reconcile("t", {"v": 1},
-                                               lambda: marker.exists())
+                        # 回復担当が新しいリースで引き継いで照合する (R02)
+                        rec = runner.reconcile(
+                            "t", {"v": 1}, lambda: marker.exists(),
+                            lease=led.acquire_lease("t", "recovery", 60))
                         self.assertIn(rec["status"], ("confirmed", "failed"))
                     self.assertTrue(led.verify_chain()["ok"])
 
@@ -179,7 +181,9 @@ class TestKillRecoveryRemainingPoints(unittest.TestCase):
                 result = runner.run("t", {"v": 1}, lambda: calls.append(1) or {"ok": 2})
                 self.assertEqual(result["status"], "needs_reconcile")
                 self.assertEqual(calls, [])  # 危険な再実行0
-                rec = runner.reconcile("t", {"v": 1}, lambda: marker.exists())
+                rec = runner.reconcile(
+                    "t", {"v": 1}, lambda: marker.exists(),
+                    lease=led.acquire_lease("t", "recovery", 60))
                 self.assertEqual(rec["status"], "failed")  # 未受領が確定→再試行可能
                 retry = runner.run("t", {"v": 1}, lambda: {"ok": 3})
                 self.assertEqual(retry["status"], "confirmed")
@@ -202,7 +206,9 @@ class TestKillRecoveryRemainingPoints(unittest.TestCase):
                     digest = hashlib.sha256(marker.read_bytes()).hexdigest()
                     return (digest == marker.with_suffix(".sha").read_text(),
                             {"evidence_sha256": digest})
-                rec = runner.reconcile("t", {"v": 1}, check)
+                rec = runner.reconcile(
+                    "t", {"v": 1}, check,
+                    lease=led.acquire_lease("t", "recovery", 60))
                 self.assertEqual(rec["status"], "confirmed")
                 self.assertEqual(rec["result"]["evidence_sha256"],
                                  marker.with_suffix(".sha").read_text())

@@ -1,0 +1,12 @@
+{
+  "_comment": "Fictional observations, one per domain. ts is a fixed epoch second. No real data.",
+  "research": {"ts": 1700000000, "score": 0.5, "rank": 500, "total_teams": 1000},
+  "study": {"ts": 1700000000, "planned_units": 10, "completed_units": 5},
+  "routine": {"ts": 1700000000, "amount": 80, "secondary": 20},
+  "schedule": {"ts": 1700000000, "window": [1700000000, 1700007200]},
+  "dev": {"ts": 1700000000, "tests_passed": 12, "tests_failed": 0,
+          "backlog": [{"id": "demo-a", "impact": 6, "effort": 2},
+                      {"id": "demo-b", "impact": 3, "effort": 1}]},
+  "hobby": {"ts": 1700000000, "offers": [{"id": "offer-x", "base_price": 100, "fees": [10]}]},
+  "career": {"ts": 1700000000, "current": {"skill_a": 3}, "target": {"skill_a": 5}}
+}

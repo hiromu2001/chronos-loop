@@ -7,7 +7,7 @@ VRF-04 出力リンター。いずれも読み取り・純関数中心で、外�
 from .evidence import (
     EvidenceSpec, EvidenceVerifier, VerificationResult, Violation,
     validate_schema, decide_closure, ClosureDecision,
-    VERIFIED, HELD, FAILED,
+    VERIFIED, HELD, FAILED, VERIFIER_VERSION,
 )
 from .invariants import (
     Constraint, DomainInvariantChecker, InvariantReport, InvariantViolation,
@@ -18,7 +18,7 @@ from .linter import LinterConfig, LintReport, LintViolation, OutputLinter
 __all__ = [
     "EvidenceSpec", "EvidenceVerifier", "VerificationResult", "Violation",
     "validate_schema", "decide_closure", "ClosureDecision",
-    "VERIFIED", "HELD", "FAILED",
+    "VERIFIED", "HELD", "FAILED", "VERIFIER_VERSION",
     "Constraint", "DomainInvariantChecker", "InvariantReport",
     "InvariantViolation",
     "ShadowCase", "ShadowEvaluator", "ShadowReport", "CaseResult",

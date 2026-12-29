@@ -140,6 +140,8 @@ def extract_clean(source: str | Path, dest: str | Path,
             files.append({"path": rel.as_posix(),
                           "sha256": hashlib.sha256(data).hexdigest(),
                           "size": len(data)})
+        # 除外した個人ファイルのパスはマニフェストに列挙しない。
+        # 件数だけを残す（パス一覧は呼び出し側の戻り値のみ）。
         manifest = {
             "kind": "clean_extraction",
             "extraction_id": extraction_id,
@@ -147,7 +149,7 @@ def extract_clean(source: str | Path, dest: str | Path,
             "file_count": len(files),
             "total_bytes": sum(f["size"] for f in files),
             "files": files,
-            "excluded": excluded,
+            "excluded_count": len(excluded),
             "history_included": False,
         }
         (staging / MANIFEST_NAME).write_text(

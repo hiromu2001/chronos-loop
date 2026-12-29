@@ -45,6 +45,9 @@ class ApprovalCard:
     title: str
     payload: dict = field(default_factory=dict)
     risk: str = ""
+    # gate=要承認 / user_fact=要回答 / reconcile=照合待ち / other=その他要判断
+    kind: str = "other"
+    task_id: str = ""
 
     @property
     def payload_sha(self) -> str:
@@ -61,6 +64,8 @@ class ApprovalCard:
             "domain_label": DOMAIN_LABELS.get(self.domain, self.domain),
             "title": self.title,
             "risk": self.risk,
+            "kind": self.kind,
+            "task_id": self.task_id,
             "payload_sha": self.payload_sha,
             # 承認ボタンはトークン束縛前提の表示のみ。実送信経路は持たない。
             "action": {"kind": "approve", "mode": "display_only",
@@ -74,6 +79,9 @@ class NightResult:
     title: str
     summary: str = ""
     evidence_count: int = 0
+    verified_at: str = ""
+    outcome_id: str = ""
+    reference: str = ""
 
 
 def _empty_counts() -> dict[str, int]:
@@ -87,14 +95,31 @@ def build_dashboard(
     running_loops: list[dict] | None = None,
     disabled_domains: list[str] | None = None,
     kpis: dict[str, dict] | None = None,
+    warnings: list[str] | None = None,
 ) -> dict:
-    """一覧画面データを生成する。未知分野のタスクは捨てず unknown へ集約し件数を出す。"""
-    tasks = tasks or []
-    approvals = approvals or []
-    night_results = night_results or []
-    running_loops = running_loops or []
+    """一覧画面データを生成する。
+
+    - 未知分野・未知状態のタスクも総数から落とさない（警告件数として出す）。
+    - night_results=None は「未測定」、[] は「観測済みで成果0件」。混同しない。
+    - approval_count は従来どおり要判断カード総数。種類別件数を併記する。
+    """
+    tasks = list(tasks or [])
+    approvals = list(approvals or [])
+    night_measured = night_results is not None
+    night_results = list(night_results or [])
+    running_loops = list(running_loops or [])
     disabled = [d for d in (disabled_domains or []) if d in DOMAIN_IDS]
+    unknown_disabled = [d for d in (disabled_domains or []) if d not in DOMAIN_IDS]
     kpis = kpis or {}
+    warnings = list(warnings or [])
+
+    def night_dict(n: NightResult) -> dict:
+        return {"domain": n.domain,
+                "domain_label": DOMAIN_LABELS.get(n.domain, n.domain),
+                "title": n.title, "summary": n.summary,
+                "evidence_count": n.evidence_count,
+                "verified_at": n.verified_at, "outcome_id": n.outcome_id,
+                "reference": n.reference}
 
     tabs: dict[str, dict] = {}
     for domain_id, label in DOMAINS:
@@ -108,45 +133,68 @@ def build_dashboard(
             "label": label,
             "disabled": domain_id in disabled,
             "counts": counts,
+            "task_total": len(domain_tasks),
             "tasks": [
                 {"task_id": t.task_id, "title": t.title, "state": t.state,
                  "detail": t.detail, "component": t.component}
                 for t in domain_tasks
             ],
             "approvals": [a.to_dict() for a in approvals if a.domain == domain_id],
-            "night_results": [
-                {"title": n.title, "summary": n.summary,
-                 "evidence_count": n.evidence_count}
-                for n in night_results if n.domain == domain_id
-            ],
+            "night_results": [night_dict(n) for n in night_results
+                              if n.domain == domain_id],
             "kpi": dict(kpis.get(domain_id, {})),
         }
 
+    # 総数は全タスクから数える。未知分野をタブ外として落とさない。
     total_counts = _empty_counts()
-    for tab in tabs.values():
-        for state, n in tab["counts"].items():
-            total_counts[state] += n
+    unknown_state_count = 0
+    for t in tasks:
+        if t.state in total_counts:
+            total_counts[t.state] += 1
+        else:
+            unknown_state_count += 1
     unknown_tasks = [t for t in tasks if t.domain not in DOMAIN_IDS]
+    approval_by_kind = {"gate": 0, "user_fact": 0, "reconcile": 0, "other": 0}
+    for a in approvals:
+        approval_by_kind[a.kind if a.kind in approval_by_kind else "other"] += 1
+
+    blocked = sum(v for k, v in total_counts.items() if k.startswith("blocked-"))
+    if disabled or unknown_disabled:
+        status = "disabled"
+    elif warnings or unknown_tasks or unknown_state_count:
+        status = "warning"
+    elif approvals:
+        status = "waiting_for_user"
+    elif total_counts["failed"] or total_counts["held"] or blocked:
+        status = "blocked"
+    elif running_loops or total_counts["running"]:
+        status = "running"
+    elif total_counts["ready"]:
+        status = "ready"
+    else:
+        status = "waiting"  # 実行中0・次工程0。稼働中とは言わない
 
     return {
         "component": "UIX-01",
         "scope": "local_or_private_only",  # 修正I: 公開ホストへ出さない
         "overview": {
+            "status": status,
+            "warnings": warnings,
+            "warning_count": len(warnings),
             # 障害分野は最上段（事前レビュー修正Dと連動）
             "disabled_domains": [
                 {"domain": d, "label": DOMAIN_LABELS[d]} for d in disabled
-            ],
+            ] + [{"domain": d, "label": d} for d in unknown_disabled],
             "counts": total_counts,
-            "task_total": sum(total_counts.values()),
+            "task_total": len(tasks),
             "unknown_domain_task_count": len(unknown_tasks),
-            "night_results": [
-                {"domain": n.domain,
-                 "domain_label": DOMAIN_LABELS.get(n.domain, n.domain),
-                 "title": n.title, "summary": n.summary,
-                 "evidence_count": n.evidence_count}
-                for n in night_results
-            ],
-            "night_result_count": len(night_results),
+            "unknown_domain_tasks": [
+                {"task_id": t.task_id, "domain": t.domain, "title": t.title,
+                 "state": t.state} for t in unknown_tasks],
+            "unknown_state_task_count": unknown_state_count,
+            "night_results": [night_dict(n) for n in night_results],
+            "night_results_measured": night_measured,
+            "night_result_count": len(night_results) if night_measured else None,
             "running_loops": [
                 {"loop_id": str(l.get("loop_id", "")),
                  "domain": str(l.get("domain", "")),
@@ -157,9 +205,11 @@ def build_dashboard(
                 for l in running_loops
             ],
             "running_loop_count": len(running_loops),
+            "ready_count": total_counts["ready"],
             # 承認待ちは全分野を1か所へ集約
             "approvals": [a.to_dict() for a in approvals],
             "approval_count": len(approvals),
+            "approval_counts_by_kind": approval_by_kind,
         },
         "tabs": [tabs[d] for d in DOMAIN_IDS],
     }

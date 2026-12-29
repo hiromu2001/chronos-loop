@@ -28,9 +28,9 @@ from ..observe.frontload import WaitingTask, generate_frontload
 from ..verify.shadow import ShadowCase, ShadowEvaluator
 
 LOCAL_TZ = dt.timezone(dt.timedelta(hours=9))
-STATES = ("ready|running|scheduled|blocked-judge|blocked-limit|"
-          "blocked-gate|blocked-user-fact|done")
-ROW = re.compile(rf"^- ([\w-]+) \| ({STATES}) \| (.*)$")
+# 入力解釈はUI/計測と共通（箇条書き＋台帳投影、コロン入りID、全タスク状態）。
+# 差分照合する判定ロジック（independent_scan）自体の独立性は保つ。
+from ..ui.live import parse_work_queue as _parse_work_queue
 # queue-advance.scan と同じ判定意味の独立再実装（差分照合の候補側）
 _TIER1_WAIT = re.compile(r"(Tier1|tier1)[^|]{0,30}(待ち|まで|承認なし|明示承認|復活|再審査|ゲート)")
 _ALT = re.compile(r"(Tier2|tier2|Tier3|tier3|代替|並行|judge-chain|待たない|待たず)", re.I)
@@ -48,16 +48,14 @@ _WHEN = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})\s+([\w-]+)")
 
 
 def parse_queue(qtext: str) -> list[dict]:
+    tasks, _warnings = _parse_work_queue(qtext)
     rows = []
-    for line in qtext.splitlines():
-        m = ROW.match(line)
-        if not m:
-            continue
-        qid, state, rest = m.groups()
-        fields = [f.strip() for f in rest.split("|")]
-        rows.append({"id": qid, "state": state, "rest": rest,
-                     "title": fields[0] if fields else "",
-                     "next": fields[1] if len(fields) > 1 else ""})
+    for t in tasks:
+        rest = " | ".join(x for x in (t.title, t.next_step, t.owner,
+                                      t.resume, t.gate) if x)
+        rows.append({"id": t.task_id, "state": t.state, "rest": rest,
+                     "title": t.title, "next": t.next_step,
+                     "domain": t.domain})
     return rows
 
 
@@ -177,6 +175,97 @@ class ShadowCycleResult:
                 f"routes_missing={len(self.routes_missing)}")
 
 
+class ShadowPreflightError(RuntimeError):
+    """既存環境比較モードの前提不足。処理前に不足と対応方法を示して止める。"""
+
+    def __init__(self, missing: list[str], remedy: str):
+        self.missing = list(missing)
+        self.remedy = remedy
+        super().__init__(
+            "シャドウ比較の前提が不足しています: " + ", ".join(self.missing)
+            + "。対応: " + remedy)
+
+
+def preflight_shadow(ops_root: Path) -> dict:
+    """既存環境を比較するモードの入力を処理前に確認する（R16）。
+
+    参照実装 queue-advance.py・キュー・読取可否を複製より前に検査し、
+    不足なら対応方法を表示して終了できる形で例外にする。
+    新規導入の確認は外部の旧運用環境に依存しない run_demo を使う。
+    """
+    ops_root = Path(ops_root)
+    missing: list[str] = []
+    queue = ops_root / "work-queue.md"
+    reference = ops_root / "queue-advance.py"
+    if not queue.is_file():
+        missing.append(f"作業キュー {queue}")
+    if not reference.is_file():
+        missing.append(f"参照実装 {reference}")
+    if missing:
+        raise ShadowPreflightError(
+            missing,
+            "既存運用環境のルートを --ops で指定してください。"
+            "新規導入の動作確認だけなら demo モード"
+            "（固定入力・既知の期待値）を使ってください")
+    for path in (queue, reference):
+        try:
+            path.read_bytes()[:1]
+        except OSError as exc:
+            raise ShadowPreflightError(
+                [f"読取不可 {path}: {exc}"],
+                "ファイルの権限を確認してください") from exc
+    try:
+        _reference_scan(ops_root)
+    except Exception as exc:  # 参照実装の読込失敗は処理前に止める
+        raise ShadowPreflightError(
+            [f"参照実装を読込できません {reference}: {exc}"],
+            "queue-advance.py が scan(qtext, now) を持つか確認してください"
+        ) from exc
+    return {"ops_root": str(ops_root), "queue": str(queue),
+            "reference": str(reference), "ok": True}
+
+
+# 新規導入デモ用の固定入力と既知の期待値（自分自身との比較にしない）。
+DEMO_QUEUE = (
+    "# 作業キュー（デモ固定入力）\n"
+    "- demo-ready | ready | 固定入力の確認 | 着手 | x | - | -\n"
+    "- demo-blocked | blocked-judge | 判定待ち | Tier1待ち | x | "
+    "2020-01-01T00:00 cron-x | -\n"
+    "- demo-done | done | 済 | - | x | - | -\n"
+)
+DEMO_EXPECTED = {
+    ("INFO", "ready即着手", "demo-ready"),
+    ("NG", "blocked期限切れ", "demo-blocked"),
+    ("NG", "Tier1単独滞留", "demo-blocked"),
+}
+
+
+def run_demo(state_dir: Path, now: dt.datetime | None = None) -> dict:
+    """固定入力で独立走査を既知の期待値と照合する新規導入デモ（R16）。
+
+    外部の旧運用環境（queue-advance.py 等）に依存しない。空の評価や
+    自分自身との比較を一致率100%にしない。
+    """
+    now = now or dt.datetime(2030, 1, 15, 20, 0, tzinfo=LOCAL_TZ)
+    findings = {tuple(f) for f in independent_scan(DEMO_QUEUE, now)}
+    matched = len(findings & DEMO_EXPECTED)
+    result = {
+        "mode": "demo",
+        "input": "fixed",
+        "expected": sorted(map(list, DEMO_EXPECTED)),
+        "findings": sorted(map(list, findings)),
+        "matched": matched,
+        "total": len(DEMO_EXPECTED),
+        "agreement": matched / len(DEMO_EXPECTED) if DEMO_EXPECTED else 0.0,
+        "ok": findings == DEMO_EXPECTED,
+    }
+    state_dir = Path(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "demo-result.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return result
+
+
 def run_cycle(ops_root: Path, state_dir: Path,
               now: dt.datetime | None = None) -> ShadowCycleResult:
     ops_root, state_dir = Path(ops_root), Path(state_dir)
@@ -186,6 +275,8 @@ def run_cycle(ops_root: Path, state_dir: Path,
     flag = state_dir / "enabled.shadow"
     if flag.exists() and flag.read_text(encoding="utf-8").strip() == "0":
         raise RuntimeError("killswitch: enabled.shadow=0")
+    # R16: 参照実装・キューの不足は複製前に止める（複製後の失敗にしない）。
+    preflight_shadow(ops_root)
     state_dir.mkdir(parents=True, exist_ok=True)
 
     queue_path = ops_root / "work-queue.md"

@@ -204,7 +204,13 @@ def _parse_yaml_or_json(text: str) -> dict:
     try:
         import yaml  # type: ignore
     except ImportError:
-        return json.loads(text)  # JSON は YAML の部分集合として受理
+        try:
+            return json.loads(text)  # JSON は YAML の部分集合として受理
+        except ValueError:
+            raise ConfigError(
+                "YAML形式の設定には PyYAML が必要です"
+                "（pip install 'chronos-loop[yaml]'）。"
+                "JSON形式の設定は PyYAML なしで使えます") from None
     data = yaml.safe_load(text)
     if not isinstance(data, dict):
         raise ConfigError("設定ファイルの最上位は辞書であること")

@@ -1,7 +1,7 @@
 # ADR: 契約v2 への改版 (INIT-00 / INIT-13)
 
 ## 背景
-再レビュー判定 §5・§7・§11 により、INIT-00 の確定契約として
+INIT-00 の確定契約として
 `contracts/v2/manifest.yaml` (28部品所有権・7分野・run_key / effect_key /
 fence / evidence / allow / max_attempts_per_cause 等) と、全部品必須の
 契約7ファイル、入力版の統一、状態遷移表の明示データ化が確定した。

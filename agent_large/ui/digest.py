@@ -42,22 +42,48 @@ def build_digest(
     lines: list[str] = []
     lines.append(f"件名: {title}" + (f"（{date_label}）" if date_label else ""))
 
-    # 結論（障害分野は最上段）
+    # 結論（停止・読取異常を最上段にし、成功表示を優先しない）
+    by_kind = ov.get("approval_counts_by_kind") or {}
+    kind_parts = []
+    for approval_kind, kind_label in (("gate", "要承認"),
+                                      ("user_fact", "要回答"),
+                                      ("reconcile", "照合待ち"),
+                                      ("other", "要判断")):
+        if by_kind.get(approval_kind):
+            kind_parts.append(f"{kind_label}{by_kind[approval_kind]}件")
     if ov["disabled_domains"]:
         names = "、".join(d["label"] for d in ov["disabled_domains"])
-        lines.append(f"結論: ⚠️{names} が障害で停止中です。先にこちらを確認してください。")
+        lines.append(f"結論: ⚠️{names} が停止中です。自動実行は止め、"
+                     "先に停止理由と照合待ちを確認してください。")
+    elif ov.get("warning_count") or ov.get("unknown_domain_task_count") \
+            or ov.get("unknown_state_task_count"):
+        lines.append("結論: ⚠️読み取れない行・分野不明・状態不明があります。"
+                     "0件正常とは扱わず、警告を確認してください。")
     elif ov["approval_count"]:
-        lines.append(f"結論: 承認待ちが{ov['approval_count']}件あります。一覧画面で確認できます。")
+        detail = "／".join(kind_parts) if kind_parts else f"{ov['approval_count']}件"
+        lines.append(f"結論: {detail}あります。一覧画面で確認できます。")
+    elif ov["counts"]["failed"] or ov["counts"]["held"] or \
+            any(v for k, v in ov["counts"].items() if k.startswith("blocked-")):
+        lines.append("結論: 失敗・保留・待ちのタスクがあります。理由を確認してください。")
+    elif ov["running_loop_count"] or ov["counts"]["running"]:
+        lines.append("結論: 実行中のタスクがあります。各分野の進み具合は以下のとおりです。")
+    elif ov["counts"]["ready"]:
+        lines.append("結論: 着手可能なタスクがあります。各分野の進み具合は以下のとおりです。")
     else:
-        lines.append("結論: 承認待ちはありません。各分野の進み具合は以下のとおりです。")
+        lines.append("結論: 待機中です。実行中・着手可能なタスクはありません。")
 
-    # 夜間成果（朝）/ 本日の成果（夜）
+    # 夜間成果（朝）/ 本日の成果（夜）。入力なしは未測定で、0件と偽らない。
     label = "夜間の成果" if kind == "morning" else "本日の成果"
-    lines.append(f"{label}: {ov['night_result_count']}件")
+    if ov.get("night_result_count") is None:
+        lines.append(f"{label}: 未測定（夜間記録の入力がありません）")
+    else:
+        lines.append(f"{label}: {ov['night_result_count']}件")
     for n in ov["night_results"]:
         ev = f"（証拠{n['evidence_count']}件）" if n["evidence_count"] else ""
         summary = f" — {n['summary']}" if n["summary"] else ""
-        lines.append(f"・【{n['domain_label']}】{n['title']}{summary}{ev}")
+        when = f"／検証 {n['verified_at']}" if n.get("verified_at") else ""
+        ref = f"／参照 {n['reference']}" if n.get("reference") else ""
+        lines.append(f"・【{n['domain_label']}】{n['title']}{summary}{ev}{when}{ref}")
 
     lines.append(f"稼働中のループ: {ov['running_loop_count']}件")
     for loop in ov["running_loops"]:
@@ -77,16 +103,19 @@ def build_digest(
         f"着手可能{c['ready']}／失敗{c['failed']}）、承認待ち{ov['approval_count']}件"
     )
     if ov["unknown_domain_task_count"]:
-        lines.append(f"⚠️分野不明のタスクが{ov['unknown_domain_task_count']}件あります（集計外）。")
+        lines.append(f"⚠️分野不明のタスクが{ov['unknown_domain_task_count']}件あります（総数には含み、分野別タブ外です）。")
     if resources:
         lines.append(f"資源: {resources}")
 
     # 承認待ち集約
     if ov["approvals"]:
-        lines.append("承認待ち（1か所集約）:")
+        lines.append("要判断（1か所集約）:")
+        kind_label = {"gate": "要承認", "user_fact": "要回答",
+                      "reconcile": "照合待ち", "other": "要判断"}
         for a in ov["approvals"]:
             risk = f"／リスク: {a['risk']}" if a["risk"] else ""
-            lines.append(f"・【{a['domain_label']}】{a['title']}{risk}")
+            label = kind_label.get(a.get("kind", "other"), "要判断")
+            lines.append(f"・[{label}]【{a['domain_label']}】{a['title']}{risk}")
 
     # 次工程
     lines.append("⏭️ 次工程:")
@@ -94,9 +123,16 @@ def build_digest(
     if steps:
         lines.extend(f"・{s}" for s in steps)
     elif ov["approval_count"]:
-        lines.append("・❓要判断: 承認待ちの採否を決める")
+        lines.append("・❓要判断: 要承認・要回答・照合待ちを確認する"
+                     "（照合待ちは再実行しない）")
+    elif ov["running_loop_count"] or ov["counts"]["running"]:
+        lines.append("・実行中: 完了または照合待ちへの遷移を確認する")
+    elif ov["counts"]["ready"]:
+        lines.append("・✅着手可能: 着手可能なタスクから進める")
+    elif ov["counts"]["failed"] or ov["counts"]["held"]:
+        lines.append("・失敗・保留の理由を確認する")
     else:
-        lines.append("・✅着手済み: 稼働ループが継続中。新しい材料が揃い次第すぐ進めます")
+        lines.append("・待機中: 新しい材料が揃い次第すぐ進めます")
 
     text = annotate("\n".join(lines), glossary)
     unexplained = find_unexplained_codes(text, glossary)

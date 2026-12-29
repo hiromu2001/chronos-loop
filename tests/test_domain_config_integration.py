@@ -35,7 +35,9 @@ class TestDomainConfigIntegration(unittest.TestCase):
         self.assertEqual(self.adapters["schedule"].cfg_number("min_sleep_minutes"), 420.0)
         self.assertEqual(self.adapters["career"].cfg("factors"), {"skill_a": 2.0})
         dev = self.adapters["dev"]
-        self.assertEqual(dev.cfg_number("budget"), 10.0)
+        # dev は閾値を参照しない。旧例の notify_threshold/budget は効果が
+        # 無かったため例から外し、ローダーが移行案内付きで拒否する。
+        self.assertEqual(self.configs["dev"], {})
         obs = dev.normalize({"ts": TS, "tests_passed": 3, "tests_failed": 0,
                              "backlog": [{"id": "a", "impact": 5, "effort": 1}]})
         self.assertEqual(obs.domain, "dev")
@@ -45,7 +47,7 @@ class TestDomainConfigIntegration(unittest.TestCase):
         legacy = "personal" + "_dev"
         self.assertEqual(canonical_domain_id(legacy), "dev")
         self.assertEqual(get_adapter(legacy).domain_id, "dev")
-        self.assertEqual(all_adapters({legacy: {"budget": 7}})["dev"].cfg("budget"), 7)
+        self.assertEqual(all_adapters({legacy: {}})["dev"].domain_id, "dev")
 
 
 if __name__ == "__main__":

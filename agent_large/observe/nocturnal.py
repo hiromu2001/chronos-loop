@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 from ..contracts.types import Event
+from ..safety.killswitch import KillSwitch
 
 
 @dataclass(frozen=True)
@@ -53,11 +54,30 @@ class SleepWindow:
         return "N2"
 
     def wake_summary_at(self, now: datetime) -> datetime:
-        """起床+5分（睡眠判定は起床予定+5分以降、の既定）。"""
-        _, end = self._bounds(now)
-        if end <= now:
-            end += timedelta(days=1)
-        return end + timedelta(minutes=5)
+        """直近の睡眠区間に対応する起床+5分（当日分の回収時刻）。
+
+        起床後5分までは当日分を選び、時刻を過ぎても未報告なら当日分を
+        1回回収できるよう過去時刻のまま返す。次回予定は
+        next_wake_summary_at で別に計算し、配信済み判定と混同しない。
+        """
+        # 直近の就寝開始（今日または昨日）から対応する起床を求める。
+        bed_today = datetime.combine(now.date(), self.bedtime, tzinfo=now.tzinfo)
+        bed_start = bed_today if bed_today <= now else bed_today - timedelta(days=1)
+        wake = datetime.combine(bed_start.date(), self.wake, tzinfo=now.tzinfo)
+        if wake <= bed_start:  # 日跨ぎ睡眠
+            wake += timedelta(days=1)
+        return wake + timedelta(minutes=5)
+
+    def next_wake_summary_at(self, now: datetime) -> datetime:
+        """now より後にある次の起床+5分（次回予定の計算専用）。"""
+        candidate = self.wake_summary_at(now)
+        while candidate <= now:
+            candidate += timedelta(days=1)
+        return candidate
+
+    def wake_summary_due(self, now: datetime) -> bool:
+        """当日分の朝報告時刻に達しているか（配信済みかどうかは別管理）。"""
+        return self.wake_summary_at(now) <= now
 
 
 @dataclass
@@ -86,7 +106,14 @@ class NocturnalOrchestrator:
         self.disabled: dict[str, DisabledDomain] = {}
         self.morning_queue: list[dict] = []   # 朝ダイジェスト行き通知
         self.night_results: list[dict] = []   # 夜間成果
+        # 状態ファイル破損時は自動で再開しない（フェイルクローズ）。
+        self.state_corrupt: bool = False
         self._load()
+
+    @property
+    def killswitch(self) -> KillSwitch | None:
+        """停止判断の共通窓口。状態ファイルと同じディレクトリを見る。"""
+        return KillSwitch(self.state_path.parent) if self.state_path else None
 
     # -- 状態永続化（注入パスのみ・原子的） ------------------------------
     def _load(self) -> None:
@@ -94,16 +121,45 @@ class NocturnalOrchestrator:
             return
         try:
             raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-            self.disabled = {d: DisabledDomain(**v)
-                             for d, v in raw.get("disabled", {}).items()}
-            self.morning_queue = raw.get("morning_queue", [])
-            self.night_results = raw.get("night_results", [])
-        except (ValueError, TypeError, OSError):
+            if not isinstance(raw, dict):
+                raise ValueError("night state is not an object")
+            disabled = {d: DisabledDomain(**v)
+                        for d, v in raw.get("disabled", {}).items()}
+            morning_queue = raw.get("morning_queue", [])
+            night_results = raw.get("night_results", [])
+            if not isinstance(morning_queue, list) or not isinstance(night_results, list):
+                raise ValueError("night state queues are not lists")
+        except (ValueError, TypeError, OSError, AttributeError):
+            # 破損した停止情報を「停止なし」に読み替えない。内容は保持し、
+            # 明示確認を経た clear_corrupt_state まで自動実行を保留する。
             self.disabled, self.morning_queue, self.night_results = {}, [], []
+            self.state_corrupt = True
+            return
+        self.disabled = disabled
+        self.morning_queue = morning_queue
+        self.night_results = night_results
+
+    def clear_corrupt_state(self, *, confirmed: bool) -> bool:
+        """破損状態の明示解除。破損ファイルは退避して保持する（削除しない）。"""
+        if not confirmed or not self.state_corrupt or not self.state_path:
+            return False
+        aside = self.state_path.with_name(
+            self.state_path.name + ".corrupt-"
+            + datetime.now().strftime("%Y%m%dT%H%M%S"))
+        if aside.exists():
+            return False
+        os.replace(self.state_path, aside)
+        self.state_corrupt = False
+        self._save()
+        return True
 
     def _save(self) -> None:
         if not self.state_path:
             return
+        if self.state_corrupt:
+            raise RuntimeError(
+                "night state is corrupt; automatic execution held "
+                "until explicit clear_corrupt_state(confirmed=True)")
         payload = {"disabled": {d: vars(v) for d, v in self.disabled.items()},
                    "morning_queue": self.morning_queue,
                    "night_results": self.night_results}
@@ -149,6 +205,14 @@ class NocturnalOrchestrator:
             if eff not in entry.pending_effects:
                 entry.pending_effects.append(eff)  # 再実行せず照合待ち
         self._save()
+        # 共通の停止窓口にも立てる。夜間JSONが壊れても停止が消えない。
+        ks = self.killswitch
+        if ks is not None:
+            try:
+                ks.trip("domain", domain, reason=reason,
+                        now=now.timestamp())
+            except ValueError:
+                pass  # 分野名がファイル名に使えない場合はJSON側の停止で守る
         return Event(component="OBS-03", type="domain_disabled",
                      ts=now.timestamp(),
                      payload={"domain": domain, "reason": reason,
@@ -157,16 +221,41 @@ class NocturnalOrchestrator:
                               "pending_effects": list(entry.pending_effects),
                               "notified": False})
 
+    def stop_reason(self, domain: str) -> str:
+        """自動実行を止める理由。空文字なら実行可。"""
+        if self.state_corrupt:
+            return "night_state_corrupt"
+        if domain in self.disabled:
+            return f"domain_disabled:{self.disabled[domain].reason}"
+        ks = self.killswitch
+        if ks is not None:
+            try:
+                ok, reason = ks.check_automatic(domain)
+            except ValueError:
+                ok, reason = True, ""
+            if not ok:
+                return reason
+        return ""
+
     def is_domain_enabled(self, domain: str) -> bool:
-        return domain not in self.disabled
+        return not self.stop_reason(domain)
 
     def reenable(self, domain: str, *, confirmed: bool) -> bool:
         """再有効化は明示確認がある時だけ（自動では戻さない）。"""
-        if not confirmed or domain not in self.disabled:
+        if not confirmed or self.state_corrupt:
             return False
-        del self.disabled[domain]
-        self._save()
-        return True
+        was_disabled = domain in self.disabled
+        if was_disabled:
+            del self.disabled[domain]
+            self._save()
+        ks = self.killswitch
+        cleared = False
+        if ks is not None:
+            try:
+                cleared = ks.clear("domain", domain)
+            except ValueError:
+                cleared = False
+        return was_disabled or cleared
 
     # -- 夜間計画 ------------------------------------------------------------
     def plan_night(self, tasks: list[NightTask],
@@ -174,8 +263,10 @@ class NocturnalOrchestrator:
         """予算内で夜間に回すタスクを選ぶ。DISABLED分野・ユーザーゲート必須は除外。"""
         eligible, held = [], []
         for t in tasks:
-            if not self.is_domain_enabled(t.domain):
-                held.append({"task_id": t.task_id, "reason": "domain_disabled"})
+            stop = self.stop_reason(t.domain)
+            if stop:
+                held.append({"task_id": t.task_id, "reason": "domain_disabled",
+                             "detail": stop})
             elif t.requires_user_gate:
                 held.append({"task_id": t.task_id, "reason": "user_gate"})
             else:
@@ -204,8 +295,16 @@ class NocturnalOrchestrator:
         top = [{"domain": d.domain, "reason": d.reason, "since": d.since_iso,
                 "pending_effects": list(d.pending_effects)}
                for d in sorted(self.disabled.values(), key=lambda x: x.domain)]
+        if self.state_corrupt:
+            top.insert(0, {"domain": "*", "reason": "night_state_corrupt",
+                           "since": "", "pending_effects": []})
+        ks = self.killswitch
         return {"generated_at": now.isoformat(),
+                "state_corrupt": self.state_corrupt,
+                "stop_headlines": ks.morning_headlines() if ks else [],
                 "summary_at": self.window.wake_summary_at(now).isoformat(),
+                "summary_due": self.window.wake_summary_due(now),
+                "next_summary_at": self.window.next_wake_summary_at(now).isoformat(),
                 "top_alerts": top,               # 朝報告最上段
                 "night_results": list(self.night_results),
                 "queued_notifications": list(self.morning_queue)}

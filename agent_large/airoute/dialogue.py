@@ -85,15 +85,30 @@ def extract_summary(result: DialogueResult) -> str:
     return "\n".join(lines)
 
 
+class DialogueHeld(RuntimeError):
+    """参加者の資源・実行可否判定で保留。呼出は行っていない。"""
+
+    def __init__(self, participant: str, reason: str, result=None):
+        super().__init__(f"dialogue held: {participant}: {reason}")
+        self.participant, self.reason, self.result = participant, reason, result
+
+
 class DialogueEngine:
     def __init__(self, executor, *, log_dir=None, clock=time.time,
-                 summarizer=None):
+                 summarizer=None, pool=None, cost_pct: float = 0.0,
+                 participant_check=None):
         if executor is None:
             raise ValueError("実行器 (executor) の注入が必要")
         self._executor = executor
         self.log_dir = Path(log_dir) if log_dir else None
         self._clock = clock
         self._summarizer = summarizer  # 任意: callable(DialogueResult)->str
+        # Router と同じ資源管理: pool 指定時は費用0でもロック/上限を
+        # 参加者ごとに呼出直前に確認し、不可なら呼ばずに保留する。
+        self.pool = pool
+        self.cost_pct = cost_pct
+        # 任意: callable(Participant)->bool|(bool,reason)
+        self._participant_check = participant_check
 
     def run(self, topic: str, participants, *, rounds: int = 2,
             constraints: str = "", seed_text: str = "") -> DialogueResult:
@@ -110,7 +125,20 @@ class DialogueEngine:
             for p in participants:
                 prompt = self._build_prompt(topic, constraints, seed_text,
                                             history, p, round_no, rounds)
+                if self._participant_check is not None:
+                    verdict = self._participant_check(p)
+                    ok, reason = (verdict if isinstance(verdict, tuple)
+                                  else (bool(verdict), "participant_check"))
+                    if not ok:
+                        raise DialogueHeld(p.name, str(reason), result)
+                if self.pool is not None and p.model_key:
+                    decision = self.pool.can_use(
+                        p.model_key, cost_pct=self.cost_pct, now=self._clock())
+                    if not decision.allowed:
+                        raise DialogueHeld(p.name, decision.reason, result)
                 text = str(self._executor(p, prompt))
+                if self.pool is not None and p.model_key and self.cost_pct:
+                    self.pool.consume(p.model_key, cost_pct=self.cost_pct)
                 utterance = Utterance(round_no=round_no, participant=p.name,
                                       role=p.role, model_key=p.model_key,
                                       effort=p.effort, prompt=prompt, text=text,

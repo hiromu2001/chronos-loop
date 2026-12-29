@@ -54,12 +54,16 @@ class ApprovalTokenStore:
         if not self.path.exists():
             return {}
         try:
-            return json.loads(self.path.read_text())
-        except (ValueError, OSError):
-            return {}
+            data = json.loads(self.path.read_text())
+        except (ValueError, OSError) as exc:
+            # 破損を「承認0件」として上書きしない。呼び出し側は保留に倒す。
+            raise ValueError("approval token store is corrupt; refusing") from exc
+        if not isinstance(data, dict):
+            raise ValueError("approval token store is corrupt; refusing")
+        return data
 
     def _save(self, data: dict) -> None:
-        tmp = self.path.with_suffix(".tmp")
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, sort_keys=True))
         os.replace(tmp, self.path)
 
@@ -81,6 +85,39 @@ class ApprovalTokenStore:
         """操作・宛先・内容に束縛したトークンを発行する(authorize が要求する形式)。"""
         return self.issue(action_binding(action, config), category, ttl_seconds, now)
 
+    @staticmethod
+    def _check_record(rec, payload, category: str, now: float) -> str:
+        """空文字なら有効。消費はしない。"""
+        if rec is None:
+            return "未知のトークン"
+        if not isinstance(rec, dict):
+            return "承認レコード破損"
+        if rec.get("used"):
+            return "使用済みトークン(ワンタイム)"
+        if now > rec.get("expires_at", 0):
+            return "期限切れトークン"
+        if rec.get("payload_sha256") != payload_sha(payload):
+            return "ペイロードSHA不一致"
+        if category and rec.get("category") and rec["category"] != category:
+            return "カテゴリ不一致"
+        return ""
+
+    def validate(self, token: str, payload, category: str = "",
+                 now: float | None = None) -> tuple[bool, str]:
+        """束縛・期限・未使用を消費せずに確認する（重複判定・実行可否判定用）。"""
+        now = time.time() if now is None else now
+        if not token:
+            return False, "トークンなし"
+        key = sha256_hex(token.encode())
+        with open(self.root / ".lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                data = self._load()
+            except ValueError:
+                return False, "承認ストア破損のため保留"
+            why = self._check_record(data.get(key), payload, category, now)
+        return (not why), (why or "承認トークン有効(未消費)")
+
     def consume(self, token: str, payload, category: str = "", now: float | None = None) -> tuple[bool, str]:
         """一致時のみ消費して True。不一致・期限切れ・再利用は消費せず False。"""
         now = time.time() if now is None else now
@@ -89,18 +126,14 @@ class ApprovalTokenStore:
         key = sha256_hex(token.encode())
         with open(self.root / ".lock", "a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            data = self._load()
+            try:
+                data = self._load()
+            except ValueError:
+                return False, "承認ストア破損のため保留"
             rec = data.get(key)
-            if rec is None:
-                return False, "未知のトークン"
-            if rec.get("used"):
-                return False, "使用済みトークン(ワンタイム)"
-            if now > rec.get("expires_at", 0):
-                return False, "期限切れトークン"
-            if rec.get("payload_sha256") != payload_sha(payload):
-                return False, "ペイロードSHA不一致"
-            if category and rec.get("category") and rec["category"] != category:
-                return False, "カテゴリ不一致"
+            why = self._check_record(rec, payload, category, now)
+            if why:
+                return False, why
             rec["used"] = True
             rec["used_at"] = now
             data[key] = rec
@@ -110,20 +143,25 @@ class ApprovalTokenStore:
     def pending_count(self, now: float | None = None) -> int:
         now = time.time() if now is None else now
         return sum(1 for r in self._load().values()
-                   if not r.get("used") and now <= r.get("expires_at", 0))
+                   if isinstance(r, dict) and not r.get("used")
+                   and now <= r.get("expires_at", 0))
 
 
 def authorize(action, store: ApprovalTokenStore | None = None, token: str = "",
-              config: GateConfig | None = None, now: float | None = None) -> GateResult:
+              config: GateConfig | None = None, now: float | None = None,
+              *, consume: bool = True) -> GateResult:
     """classify + トークン。HOLD のみ、束縛(操作・宛先・データ分類・内容)一致トークンで ALLOW へ。
-    ペイロードだけに束縛したトークンは通らない(操作・宛先のすり替え防止)。"""
+    ペイロードだけに束縛したトークンは通らない(操作・宛先のすり替え防止)。
+    consume=False は実行可否・重複判定のための事前確認で、承認を消費しない。
+    実際に新規実行する直前に consume=True で1回だけ確定すること。"""
     result = classify(action, config)
     if result.decision != GATE_HOLD:
         return result  # ALLOW / HARD_DENY はトークンで変えない
     if store is None or not token:
         return result
-    ok, why = store.consume(token, action_binding(action, config), category=result.category,
-                            now=now)
+    check = store.consume if consume else store.validate
+    ok, why = check(token, action_binding(action, config), category=result.category,
+                    now=now)
     if ok:
         return GateResult(GATE_ALLOW, f"{result.reason} / {why}", result.category)
     return GateResult(GATE_HOLD, f"{result.reason} / トークン拒否: {why}", result.category)

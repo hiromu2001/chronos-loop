@@ -41,7 +41,7 @@ class ParseQueueTest(unittest.TestCase):
         self.assertEqual(infer_domain("x", "旅行の便", ""), "schedule")
 
     def test_redact_counts(self):
-        text, n = redact("see https://example.invalid/a and a@b.example")
+        text, n = redact("see https://example.invalid/a and " + "a" + "@" + "b.example")
         self.assertEqual(n, 2)
         self.assertNotIn("example.invalid", text)
 

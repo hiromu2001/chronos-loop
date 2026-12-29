@@ -141,16 +141,21 @@ class TestKpi(unittest.TestCase):
                 m = report.get(name)
                 self.assertIsNone(m.value)
                 self.assertIn("未測定", m.display())
-        # 観測ゼロ件の絶対件数は0（未測定と区別する）。
-        self.assertEqual(report.get("催促発言数(絶対件数)").value, 0)
+        # 入力なしは未測定。観測済みでゼロ件（[]）とは区別する。
+        self.assertIsNone(report.get("催促発言数(絶対件数)").value)
+        observed_zero = aggregate_kpi([])
+        self.assertEqual(observed_zero.get("催促発言数(絶対件数)").value, 0)
 
     def test_baseline_zero_means_zero_maintenance(self):
         kept = aggregate_kpi(self.classifications(["おはよう"]),
                              observation_days=7, baseline_nudges_per_day=0)
-        self.assertEqual(kept.get("催促削減率").value, 100.0)
+        # 分母0の削減率は未定義。ゼロ維持を別指標で示す。
+        self.assertIsNone(kept.get("催促削減率").value)
+        self.assertEqual(kept.get("催促ゼロ維持").value, 1.0)
         grew = aggregate_kpi(self.classifications(["進捗は？"]),
                              observation_days=1, baseline_nudges_per_day=0)
-        self.assertEqual(grew.get("催促削減率").value, 0.0)
+        self.assertIsNone(grew.get("催促削減率").value)
+        self.assertEqual(grew.get("催促ゼロ維持").value, 0.0)
 
     def test_reduction_rate(self):
         report = aggregate_kpi(self.classifications(["進捗は？"] * 3),

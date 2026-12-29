@@ -314,6 +314,32 @@ def verify_fetched_bytes(data: bytes, expected_sha256: str) -> bool:
 def bwrap_available() -> bool:
     return shutil.which("bwrap") is not None
 
+_PROBE_SOURCE = "print(2 + 3)\n"
+
+def probe_isolation(timeout=10) -> dict:
+    """実運用と同じ起動条件で無害な内蔵サンプルを隔離実行できるか実測する。
+
+    bwrap の有無だけでは判定しない（ネットワーク名前空間の準備が拒否される
+    環境がある）。隔離が成立しなければ外部スキルは利用不可とし、通常の
+    Python 実行へ自動で格下げしない。
+    """
+    if not bwrap_available():
+        return {"available": False, "bwrap_present": False,
+                "isolation": "refused",
+                "reason": "bwrap がありません。外部スキルは無効です"
+                          "（ローカルコアは利用できます）"}
+    audit = audit_source(_PROBE_SOURCE, "MIT", ("fs:tmp",))
+    res = SandboxTester(timeout=timeout).run(
+        _PROBE_SOURCE, audit, require_isolation=True)
+    if res.passed and "net" in res.isolation:
+        return {"available": True, "bwrap_present": True,
+                "isolation": res.isolation, "reason": ""}
+    return {"available": False, "bwrap_present": True,
+            "isolation": res.isolation or "refused",
+            "reason": "bwrap はありますが実隔離が成立しません: "
+                      + (res.stderr or "不明な理由")[:200]
+                      + "。外部スキルは無効です（ローカルコアは利用できます）"}
+
 @dataclass
 class SandboxResult:
     passed: bool; stdout: str = ""; stderr: str = ""; returncode: int = -1

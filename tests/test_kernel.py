@@ -23,8 +23,7 @@ from agent_large.kernel import (  # noqa: E402
     priority_score, refresh_ready, register_dag,
 )
 
-GOOD_EVIDENCE = [{"path": "out.txt", "sha256": "a" * 64, "size": 3,
-                  "kind": "file", "verified": True}]
+# R04: 模擬証拠は使わない。実ファイルを書いて検証を通す (KernelCase.good_evidence)
 
 
 class KernelCase(unittest.TestCase):
@@ -36,6 +35,13 @@ class KernelCase(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def good_evidence(self, body=b"abc"):
+        path = os.path.join(self.tmp.name, "out.txt")
+        with open(path, "wb") as fh:
+            fh.write(body)
+        return [{"path": path, "sha256": hashlib.sha256(body).hexdigest(),
+                 "size": len(body), "kind": "file", "verified": True}]
 
     def snapshot(self):
         return (self.ledger.list_tasks(),
@@ -86,7 +92,7 @@ class TestLedger(KernelCase):
     def test_transition_rules_and_evidence_gate(self):
         self.ledger.create_task("t1", "作業")
         with self.assertRaises(InvalidTransition):
-            self.ledger.transition("t1", "done", evidence=GOOD_EVIDENCE)
+            self.ledger.transition("t1", "done", evidence=self.good_evidence())
         self.ledger.transition("t1", "running")
         with self.assertRaises(EvidenceRequired):
             self.ledger.transition("t1", "done")  # 証拠なし完了禁止
@@ -96,7 +102,7 @@ class TestLedger(KernelCase):
         with self.assertRaises(EvidenceRequired):
             self.ledger.transition("t1", "done", evidence=[
                 {"path": "x", "sha256": "short", "verified": True}])
-        done = self.ledger.transition("t1", "done", evidence=GOOD_EVIDENCE)
+        done = self.ledger.transition("t1", "done", evidence=self.good_evidence())
         self.assertEqual(done["state"], "done")
         with self.assertRaises(InvalidTransition):
             self.ledger.transition("t1", "ready")  # done は終端
@@ -300,7 +306,7 @@ class TestDag(KernelCase):
         self.assertEqual(blocked_by(tasks)["g1:build"], ["g1:design"])
         # design 完了 -> build が昇格する
         self.ledger.transition("g1:design", "running")
-        self.ledger.transition("g1:design", "done", evidence=GOOD_EVIDENCE)
+        self.ledger.transition("g1:design", "done", evidence=self.good_evidence())
         self.assertEqual(refresh_ready(self.ledger), ["g1:build"])
         self.assertIn("g1:build", compute_ready(self.ledger.list_tasks()))
 
@@ -312,7 +318,7 @@ class TestDag(KernelCase):
         # 全工程完了 -> follow_up 候補が出る
         for tid in ("g1:design", "g1:build", "g1:test"):
             self.ledger.transition(tid, "running")
-            self.ledger.transition(tid, "done", evidence=GOOD_EVIDENCE)
+            self.ledger.transition(tid, "done", evidence=self.good_evidence())
             refresh_ready(self.ledger)
         candidates = next_goal_candidates(self.ledger.list_tasks(), [GOAL])
         follow = [c for c in candidates if c["kind"] == "follow_up"]
@@ -477,7 +483,7 @@ class TestRunner(KernelCase):
         result = self.runner.run("t1", "v1", lambda: {"ok": True})
         self.assertEqual(result["status"], "confirmed")
 
-    def test_stale_epoch_confirm_rejected_intent_remains(self):
+    def test_stale_epoch_confirm_rejected_dispatching_remains(self):
         lease = self.ledger.acquire_lease("t1", "worker-a", 60)
         applied = []
 
@@ -490,7 +496,7 @@ class TestRunner(KernelCase):
         with self.assertRaises(LeaseRejected):
             self.runner.run("t1", "v1", effect, lease=lease)
         self.assertEqual(applied, [1])
-        self.assertEqual(self.runner.get_effect("t1", "v1")["status"], "intent")
+        self.assertEqual(self.runner.get_effect("t1", "v1")["status"], "dispatching")
         # 新世代が照合して確定できる（再実行なし）
         new_lease = self.ledger.acquire_lease("t1", "worker-b", 60)
         reconciled = self.runner.reconcile("t1", "v1", lambda: True,
@@ -506,7 +512,7 @@ class TestRunner(KernelCase):
         result = self.runner.run("t1", "v1", lambda: object())
         self.assertEqual(result["status"], "unknown")
 
-    def test_intent_recorded_before_effect_runs(self):
+    def test_dispatching_recorded_before_effect_runs(self):
         seen = {}
 
         def effect():
@@ -515,7 +521,7 @@ class TestRunner(KernelCase):
             return {"ok": True}
 
         self.runner.run("t1", "v1", effect)
-        self.assertEqual(seen["status_during"], "intent")  # 二相: 意図が先行
+        self.assertEqual(seen["status_during"], "dispatching")  # intent->dispatching確定後に実行
 
 
 if __name__ == "__main__":

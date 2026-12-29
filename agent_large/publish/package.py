@@ -176,12 +176,14 @@ def build_public_package(source: str | Path, dest: str | Path,
             "hard-denied until the owner chooses a license and approves "
             "the final scan.\n")
     generated: list[str] = []
+    preserved: list[str] = []
     try:
         for rel, content in docs.items():
             target = dest_path / rel
             if target.exists():
-                raise ExtractionRefused(
-                    f"generated doc would overwrite existing file: {rel}")
+                # 既存 README/LICENSE 等は保持し、不足分だけ生成する
+                preserved.append(rel)
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
             generated.append(rel)
@@ -192,10 +194,15 @@ def build_public_package(source: str | Path, dest: str | Path,
             "license": license_name,
             "publish_locked": license_name is None,
             "generated_files": generated,
+            "preserved_files": preserved,
             "extracted_file_count": extraction.file_count,
-            "excluded": extraction.excluded,
+            "excluded_count": len(extraction.excluded),
             "test_totals": totals,
         }
+        if (dest_path / PACKAGE_MANIFEST).exists():
+            raise ExtractionRefused(
+                "generated manifest would overwrite existing file: "
+                + PACKAGE_MANIFEST)
         (dest_path / PACKAGE_MANIFEST).write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8")

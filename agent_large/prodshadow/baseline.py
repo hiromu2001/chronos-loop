@@ -25,12 +25,16 @@ def _in_window(day: str, start: str, end: str) -> bool:
 
 
 def build_baseline(ops_root: Path, home: Path,
-                   end_date: dt.date | None = None, days: int = 14) -> dict:
+                   end_date: dt.date | None = None, days: int = 14,
+                   tz: dt.tzinfo | None = None) -> dict:
     ops_root, home = Path(ops_root), Path(home)
-    end = end_date or dt.date(2030, 1, 15)
+    # 既定日はタイムゾーンを明示した実行日。固定日はテストと --end のみ。
+    local_tz = tz or dt.datetime.now().astimezone().tzinfo
+    end = end_date or dt.datetime.now(local_tz).date()
     start = end - dt.timedelta(days=days - 1)
     s, e = start.isoformat(), end.isoformat()
-    out: dict = {"window": {"start": s, "end": e, "days": days},
+    out: dict = {"window": {"start": s, "end": e, "days": days,
+                            "timezone": str(local_tz)},
                  "sources": {}, "coverage_notes": []}
 
     # 1) 注意ログ（ユーザーからの指摘の記録行）＝催促の下限代理指標
@@ -51,20 +55,27 @@ def build_baseline(ops_root: Path, home: Path,
             # 要旨列は分類のみに使い保存しない
             text = parts[4] if len(parts) > 4 else ""
             messages.append(Message(f"fb-{i}", text, m.group(1)))
+    feedback_present = fb_path.is_file()
     classifications = NudgeClassifier().classify_all(messages)
-    kpi = aggregate_kpi(classifications, observation_days=days)
+    # ログなしは未測定（None）。ログありで0件は実測0と区別する。
+    kpi = aggregate_kpi(classifications if feedback_present else None,
+                        observation_days=days)
     out["sources"]["feedback_log"] = {
-        "rows": sum(fb_by_day.values()), "by_day": dict(sorted(fb_by_day.items())),
+        "present": feedback_present,
+        "rows": sum(fb_by_day.values()) if feedback_present else None,
+        "by_day": dict(sorted(fb_by_day.items())),
         "by_severity": dict(fb_by_sev),
         "days_with_rows": len(fb_by_day)}
     out["nudge_proxy"] = {
         "note": "注意ログ要旨の分類（下限代理。生会話全件ではない）",
-        "classified": len(classifications),
+        "measured": feedback_present,
+        "classified": len(classifications) if feedback_present else None,
         "by_category": {c.value: n for c, n in
                         kpi.nudge_counts.by_category.items()},
-        "normal": kpi.nudge_counts.normal,
-        "total": kpi.nudge_counts.total,
-        "per_day": round(kpi.nudge_counts.total / days, 3)}
+        "normal": kpi.nudge_counts.normal if feedback_present else None,
+        "total": kpi.nudge_counts.total if feedback_present else None,
+        "per_day": (round(kpi.nudge_counts.total / days, 3)
+                    if feedback_present else None)}
     out["kpi"] = [m.display() for m in kpi.metrics]
 
     # 2) lint台帳（返信検査。開始日以降のみ＝被覆を明記）
@@ -133,7 +144,7 @@ def build_baseline(ops_root: Path, home: Path,
 
     # 6) ops直下ファイルの更新日分布（成果物量の代理。名前は出さない）
     art_by_day: collections.Counter = collections.Counter()
-    for p in ops_root.iterdir():
+    for p in (ops_root.iterdir() if ops_root.is_dir() else []):
         if p.is_file():
             day = dt.datetime.fromtimestamp(
                 p.stat().st_mtime, dt.timezone(dt.timedelta(hours=9))
@@ -191,6 +202,8 @@ def build_baseline(ops_root: Path, home: Path,
         "夜間検証済み成果/晩（夜間成果の正本台帳なし）",
         "機密流出・禁止操作の14日総数（記録経路なし。シャドウ期間のみ実測）",
     ]
+    if not feedback_present:
+        out["unmeasured"].append("催促代理指標（注意ログなし）")
     return out
 
 
@@ -199,12 +212,14 @@ def render_baseline_md(b: dict) -> str:
     lines = [f"# 過去{ w['days']}日ベースライン実測（{w['start']}〜{w['end']} LOCAL_TZ）",
              "", "ローカル材料のみ・集計のみ。個人情報・発言本文は含まない。",
              "", "## 数値",
-             f"- 注意ログ行: {src['feedback_log']['rows']}件"
+             f"- 注意ログ行: {src['feedback_log']['rows'] if src['feedback_log'].get('present', True) else '未測定（ログなし）'}{'件' if src['feedback_log'].get('present', True) else ''}"
              f"（記録のある日 {src['feedback_log']['days_with_rows']}/{w['days']}日、"
              f"深刻度 {src['feedback_log']['by_severity']}）",
-             f"- 催促代理（注意ログ要旨分類）: 合計{b['nudge_proxy']['total']}件"
-             f"・{b['nudge_proxy']['per_day']}件/日・分類 {b['nudge_proxy']['by_category']}"
-             f"・通常{b['nudge_proxy']['normal']}件",
+             (f"- 催促代理（注意ログ要旨分類）: 合計{b['nudge_proxy']['total']}件"
+              f"・{b['nudge_proxy']['per_day']}件/日・分類 {b['nudge_proxy']['by_category']}"
+              f"・通常{b['nudge_proxy']['normal']}件"
+              if b['nudge_proxy'].get('measured', True)
+              else "- 催促代理（注意ログ要旨分類）: 未測定（ログなし）"),
              f"- lint検査: {src['lint_ledger']['entries']}件"
              f"（NG {src['lint_ledger']['ng_entries']}・警告 {src['lint_ledger']['warn_entries']}"
              f"・一意{src['lint_ledger']['unique_sha']}、"

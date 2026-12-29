@@ -40,7 +40,7 @@ class DashboardTest(unittest.TestCase):
 
     def test_counts_and_unknown(self):
         d = sample_dashboard()
-        self.assertEqual(d["overview"]["task_total"], 4)
+        self.assertEqual(d["overview"]["task_total"], 5)  # 未知分野も総数に含む
         self.assertEqual(d["overview"]["unknown_domain_task_count"], 1)
         self.assertEqual(d["overview"]["counts"]["done"], 1)
         self.assertEqual(d["overview"]["counts"]["blocked-gate"], 1)
@@ -77,17 +77,18 @@ class DigestTest(unittest.TestCase):
     def test_morning_structure(self):
         text = build_digest(sample_dashboard(), "morning", "12/30")
         for needle in ("件名: 朝まとめ", "結論:", "夜間の成果: 1件", "分野別の状況:",
-                       "数値:", "承認待ち（1か所集約）", "⏭️ 次工程:"):
+                       "数値:", "要判断（1か所集約）", "⏭️ 次工程:"):
             self.assertIn(needle, text)
 
     def test_disabled_at_conclusion(self):
         text = build_digest(sample_dashboard(), "morning")
-        self.assertIn("日常 が障害で停止中", text)
+        self.assertIn("日常 が停止中", text)
 
     def test_evening(self):
         text = build_digest(build_dashboard(), "evening")
         self.assertIn("件名: 就寝前まとめ", text)
-        self.assertIn("承認待ちはありません", text)
+        self.assertIn("待機中", text)
+        self.assertIn("本日の成果: 未測定", text)
 
     def test_bad_kind(self):
         with self.assertRaises(ValueError):

@@ -19,6 +19,8 @@ from .base import (
     is_number,
     overlapping_pairs,
     progress_drift,
+    require_bool,
+    require_count,
     require_number,
     total_cost,
 )
@@ -53,13 +55,14 @@ class ResearchAdapter(DomainAdapter):
     def _normalize(self, raw):
         metrics = {
             "score": require_number(raw, "score"),
-            "rank": require_number(raw, "rank", minimum=1),
-            "total_teams": require_number(raw, "total_teams", minimum=1),
+            "rank": require_count(raw, "rank", minimum=1),
+            "total_teams": require_count(raw, "total_teams", minimum=1),
             "deadline_ts": require_number(raw, "deadline_ts"),
-            "remaining_submissions": require_number(raw, "remaining_submissions", minimum=0),
-            "experiments_planned": require_number(raw, "experiments_planned", minimum=0),
-            "experiments_done": require_number(raw, "experiments_done", minimum=0),
-            "candidate_verified": 1.0 if raw.get("candidate_verified") else 0.0,
+            "remaining_submissions": require_count(raw, "remaining_submissions"),
+            "experiments_planned": require_count(raw, "experiments_planned"),
+            "experiments_done": require_count(raw, "experiments_done"),
+            "candidate_verified": 1.0 if require_bool(
+                raw, "candidate_verified", default=False) else 0.0,
         }
         if metrics["rank"] is not None and metrics["total_teams"] is not None \
                 and metrics["rank"] > metrics["total_teams"]:
@@ -111,7 +114,15 @@ class ResearchAdapter(DomainAdapter):
                 ("integrity_check", "format_check")))
         else:
             remaining_subs = obs.metric("remaining_submissions")
-            if remaining_subs is None or remaining_subs > 0:
+            if remaining_subs is None:
+                # 欠測を「残枠あり」と扱わない。先に残数確認を促す。
+                out.append(self.make_proposal(
+                    "check_remaining_submissions",
+                    "candidate is verified but remaining submissions are unknown; "
+                    "confirm the remaining count before proposing submission",
+                    max(45.0, urgency), {},
+                    ("submission_count_record",)))
+            elif remaining_subs > 0:
                 out.append(self.make_proposal(
                     "submit", "verified candidate is ready; submission needs the user gate",
                     max(45.0, urgency), {},
@@ -124,7 +135,9 @@ class ResearchAdapter(DomainAdapter):
             if not obs.metric("candidate_verified", 0.0):
                 v.append("submission proposed without a verified candidate")
             remaining = obs.metric("remaining_submissions")
-            if remaining is not None and remaining <= 0:
+            if remaining is None:
+                v.append("submission proposed with unknown remaining submissions")
+            elif remaining <= 0:
                 v.append("submission proposed with no remaining submissions")
         return v
 
@@ -146,7 +159,8 @@ class StudyAdapter(DomainAdapter):
             "total_units": require_number(raw, "total_units", minimum=0),
             "deadline_ts": require_number(raw, "deadline_ts"),
             "mock_score": require_number(raw, "mock_score", minimum=0, maximum=1),
-            "free_slot_available": 1.0 if raw.get("free_slot_available") else 0.0,
+            "free_slot_available": 1.0 if require_bool(
+                raw, "free_slot_available", default=False) else 0.0,
         }
         if metrics["total_units"] is not None and metrics["completed_units"] is not None \
                 and metrics["completed_units"] > metrics["total_units"]:
@@ -392,16 +406,16 @@ class DevAdapter(DomainAdapter):
                           "priority": backlog_priority(impact, effort, urgency, risk)})
         items.sort(key=lambda x: (-x["priority"], x["id"]))
         metrics = {
-            "tests_passed": require_number(raw, "tests_passed", minimum=0),
-            "tests_failed": require_number(raw, "tests_failed", minimum=0),
+            "tests_passed": require_count(raw, "tests_passed"),
+            "tests_failed": require_count(raw, "tests_failed"),
             "backlog_size": float(len(items)),
         }
         return metrics, {"backlog": items}
 
     def _propose(self, obs):
         out: list[ActionProposal] = []
-        failed = obs.metric("tests_failed", 0.0) or 0.0
-        if failed > 0:
+        failed = obs.metric("tests_failed")  # None=欠測。0と混同しない
+        if failed is not None and failed > 0:
             out.append(self.make_proposal(
                 "fix_failing_tests", "tests are failing; fix before new work",
                 95.0, {"tests_failed": failed}, ("test_report",)))
@@ -414,7 +428,13 @@ class DevAdapter(DomainAdapter):
                                              "priority": top["priority"]},
                 ("implementation_record", "test_report")))
         passed = obs.metric("tests_passed")
-        if failed == 0 and passed is not None and passed > 0 and backlog:
+        if failed is None and (passed is not None or backlog):
+            out.append(self.make_proposal(
+                "check_test_results",
+                "test failure count is unknown; confirm test results "
+                "before proposing merge",
+                60.0, {"tests_passed": passed}, ("test_report",)))
+        elif failed == 0 and passed is not None and passed > 0 and backlog:
             out.append(self.make_proposal(
                 "merge", "tests pass; merging needs the user gate",
                 45.0, {"tests_passed": passed}, ("test_report", "review_record")))
@@ -423,7 +443,10 @@ class DevAdapter(DomainAdapter):
     def _invariants(self, obs, proposal):
         v = []
         if proposal is not None and proposal.action in ("merge", "publish"):
-            if (obs.metric("tests_failed", 0.0) or 0.0) > 0:
+            failed = obs.metric("tests_failed")
+            if failed is None:
+                v.append("merge/publish proposed with unknown test results")
+            elif failed > 0:
                 v.append("merge/publish proposed while tests are failing")
         return v
 
@@ -452,7 +475,8 @@ class HobbyAdapter(DomainAdapter):
             offers.append({"id": _item_id(offer, f"offer-{i}"),
                            "base_price": base,
                            "total_cost": total_cost(base, fee_list),
-                           "usable": bool(offer.get("usable", True))})
+                           "usable": require_bool(
+                               offer, "usable", default=True)})
         usable = [o for o in offers if o["usable"]]
         usable.sort(key=lambda o: (o["total_cost"], o["id"]))
         metrics = {"offer_count": float(len(offers)),

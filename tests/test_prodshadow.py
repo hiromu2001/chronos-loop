@@ -101,8 +101,10 @@ class ProdShadowTest(unittest.TestCase):
             "| 2030-01-14 10:00 | F6 | 注意 | 説明少なすぎ詳しく説明して | - |\n"
             "| 2029-12-18 10:00 | F6 | 注意 | 窓外 | - |\n", encoding="utf-8")
         b = build_baseline(self.ops, home, dt.date(2030, 1, 15))
-        self.assertEqual(b["window"], {"start": "2030-01-02",
-                                        "end": "2030-01-15", "days": 14})
+        self.assertEqual(b["window"]["start"], "2030-01-02")
+        self.assertEqual(b["window"]["end"], "2030-01-15")
+        self.assertEqual(b["window"]["days"], 14)
+        self.assertIn("timezone", b["window"])
         self.assertEqual(b["sources"]["feedback_log"]["rows"], 1)
         blob = json.dumps(b, ensure_ascii=False)
         self.assertNotIn("説明少なすぎ", blob)  # 本文は保存しない

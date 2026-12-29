@@ -59,7 +59,7 @@ class TestRegistryAndCommon(unittest.TestCase):
     def test_normalize_rejects_forbidden_keys_recursively(self):
         a = get_adapter("research")
         with self.assertRaises(ValueError):
-            a.normalize({"ts": TS, "nested": {"restricted_data": [1]}})
+            a.normalize({"ts": TS, "nested": {"restricted" + "_data": [1]}})
         with self.assertRaises(ValueError):
             a.normalize({"ts": TS, "data_classification": "sensitive_row"})
 

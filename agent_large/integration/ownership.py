@@ -1,4 +1,4 @@
-"""INIT-13 統合基盤: 所有権検査 (レビュー判定 §5-2, §5-6, §7-2, §7-3)。
+"""INIT-13 統合基盤: 所有権検査。
 
 - 28部品が INIT 番号へ重複・欠落なく1つずつ割り当てられているか検査する。
 - 変更パスが担当トラックの所有範囲内かを検査し、所有外差分を検出する。
@@ -11,31 +11,36 @@ from __future__ import annotations
 
 import posixpath
 
-# INIT番号 -> 所有パス接頭辞 (ops/ からの相対)。末尾 / はディレクトリ。
-# 契約v1のトラック所有 (contracts/CONTRACTS.md) を レビュー §5-2 の
-# INIT番号へ対応付けたもの。テストは各担当の対応ファイルのみ。
+# INIT番号 -> 所有パス接頭辞 (リポジトリルートからの相対)。末尾 / はディレクトリ。
+# 契約v1のトラック所有 (contracts/CONTRACTS.md) をINIT番号へ対応付けたもの。
+# テストは各トラックの対応ファイルのみ。
 TRACK_PATHS = {
     "00": ("agent_large/contracts/",),
     "01": ("agent_large/kernel/ledger.py", "agent_large/kernel/__init__.py"),
     "02": ("agent_large/kernel/runner.py",),
-    "03": ("agent_large/airoute/", "tests/agent_large/test_airoute.py"),
+    "03": ("agent_large/airoute/", "tests/test_airoute.py"),
     "04": ("agent_large/observe/intake.py", "agent_large/observe/poller.py"),
     "05": ("agent_large/kernel/dag.py", "agent_large/kernel/priority.py",
            "agent_large/observe/frontload.py"),
-    "06": ("agent_large/observe/nocturnal.py", "tests/agent_large/test_observe.py"),
-    "07": ("agent_large/safety/", "tests/agent_large/test_safety.py"),
-    "08": ("agent_large/skill/", "tests/agent_large/test_skill.py"),
-    "09": ("agent_large/ui/", "tests/agent_large/test_ui.py"),
+    "06": ("agent_large/observe/nocturnal.py", "tests/test_observe.py"),
+    "07": ("agent_large/safety/", "tests/test_safety.py"),
+    "08": ("agent_large/skill/", "tests/test_skill.py"),
+    "09": ("agent_large/ui/", "tests/test_ui.py"),
     "10": ("agent_large/publish/",),
     "14": ("agent_large/verify/",),
-    "15": ("agent_large/memory/", "tests/agent_large/test_memory.py"),
-    "16": ("agent_large/domains/", "tests/agent_large/test_domains.py"),
+    "15": ("agent_large/memory/", "tests/test_memory.py"),
+    "16": ("agent_large/domains/", "tests/test_domains.py"),
     # INIT-13 は統合基盤と統合テストのみ。統合候補の確定権を持つ。
     "13": ("agent_large/integration/",
-           "tests/agent_large/test_integration_contracts.py"),
+           "tests/test_integration_contracts.py",
+           # ローカル統合CLI・移行・初回導入（レビューR14-R16/第6・7節）
+           "agent_large/__main__.py", "agent_large/cli.py",
+           "agent_large/local_loop.py", "agent_large/migration.py",
+           "agent_large/prodshadow/", "tests/test_local_cli.py",
+           "tests/test_prodshadow.py", "pyproject.toml"),
 }
 
-# 契約変更権・統合確定権 (レビュー §7-3)
+# 契約変更権・統合確定権
 CONTRACT_OWNER = "00"
 INTEGRATION_OWNER = "13"
 

@@ -1,5 +1,8 @@
 """KRN-01 統合状態台帳 + KRN-02 世代リース排他。
 
+Chronos-Loop R01-R04: effects は試行(attempts)・版(version)・実行権限世代(epoch)
+で条件付き更新し、done は実ファイル証拠を検証した running からの遷移だけに限る。
+
 SQLite WAL を単一正本とし、全状態遷移をハッシュ連鎖イベントへ追記する。
 work-queue.md は台帳からの決定的投影（事前レビュー修正B: 二重書き期間の一致検査に使う）。
 旧世代（epoch不一致・失効・トークン不一致）の書き込みは拒否し、変更0を守る
@@ -9,6 +12,7 @@ Public Core: 個人情報・認証情報・機微な行データ・制限付き�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -16,6 +20,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 from agent_large.contracts.types import TASK_STATES, Event, canonical, sha256_hex
 
@@ -49,6 +54,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     burden_reduction REAL NOT NULL DEFAULT 1.0,
     cost REAL NOT NULL DEFAULT 1.0,
     payload TEXT NOT NULL DEFAULT '{}',
+    evidence_spec TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     revision INTEGER NOT NULL DEFAULT 0
@@ -81,9 +87,48 @@ CREATE TABLE IF NOT EXISTS effects (
     attempts INTEGER NOT NULL DEFAULT 0,
     epoch INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    version INTEGER NOT NULL DEFAULT 0,
+    domain TEXT NOT NULL DEFAULT '',
+    step TEXT NOT NULL DEFAULT '',
+    spec_hash TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT '',
+    target TEXT NOT NULL DEFAULT '',
+    operation TEXT NOT NULL DEFAULT '',
+    occurrence_id TEXT NOT NULL DEFAULT '',
+    protocol INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS evidence_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    run_id TEXT NOT NULL DEFAULT '',
+    attempt_no INTEGER NOT NULL DEFAULT 0,
+    input_version TEXT NOT NULL DEFAULT '',
+    spec_hash TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'file',
+    artifact_ref TEXT NOT NULL DEFAULT '',
+    path TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    verifier_version TEXT NOT NULL DEFAULT '',
+    verdict TEXT NOT NULL DEFAULT 'verified',
+    created_at REAL NOT NULL,
+    event_seq INTEGER NOT NULL DEFAULT 0
 );
 """
+
+# 旧DB移行で追加する列 (protocol=1 は旧方式: intent でも送信済みの可能性がある)
+_EFFECT_COLUMNS = {
+    "version": "INTEGER NOT NULL DEFAULT 0",
+    "domain": "TEXT NOT NULL DEFAULT ''",
+    "step": "TEXT NOT NULL DEFAULT ''",
+    "spec_hash": "TEXT NOT NULL DEFAULT ''",
+    "scope": "TEXT NOT NULL DEFAULT ''",
+    "target": "TEXT NOT NULL DEFAULT ''",
+    "operation": "TEXT NOT NULL DEFAULT ''",
+    "occurrence_id": "TEXT NOT NULL DEFAULT ''",
+    "protocol": "INTEGER NOT NULL DEFAULT 1",
+}
 
 
 class KernelError(Exception):
@@ -130,23 +175,137 @@ def _check_jsonable(obj, what: str) -> None:
         raise ValueError(f"{what} はJSON化可能でなければならない: {exc}") from exc
 
 
-def _validate_evidence(evidence) -> list:
-    """done 遷移には検証済み証拠（sha256付き）が最低1件必要。"""
-    if not evidence:
+_EVIDENCE_KINDS = ("file", "text", "json", "csv")
+
+
+def _evidence_items(evidence) -> list:
+    """証拠入力を list[dict] へ正規化する。文字列・真偽値の緩い解釈はしない。"""
+    if evidence is None:
         raise EvidenceRequired("done には証拠が必須（証拠なし完了禁止）")
+    if isinstance(evidence, dict) or hasattr(evidence, "__dataclass_fields__"):
+        evidence = [evidence]
+    if not isinstance(evidence, (list, tuple)) or not evidence:
+        raise EvidenceRequired("証拠は1件以上の list でなければならない")
     items = []
     for ev in evidence:
         if hasattr(ev, "__dataclass_fields__"):
             ev = {k: getattr(ev, k) for k in ev.__dataclass_fields__}
         if not isinstance(ev, dict):
             raise EvidenceRequired(f"証拠はdict/Evidenceであること: {ev!r}")
-        digest = str(ev.get("sha256", ""))
-        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest.lower()):
-            raise EvidenceRequired("証拠には64桁hexのsha256が必須")
-        items.append(ev)
-    if not any(ev.get("verified") for ev in items):
-        raise EvidenceRequired("検証済み（verified=True）の証拠が最低1件必須")
+        items.append(dict(ev))
     return items
+
+
+def _verify_evidence(evidence, *, task_id, root: Path, artifact_store,
+                     expected_input_version=None, expected_spec_hash=None,
+                     run_id=None, attempt_no=None, evidence_spec=None) -> list:
+    """done 用証拠の実体を検証し、正規化した記録を返す (R04)。
+
+    - verified は全件 `is True` のみ。文字列 "false" 等は不合格。
+    - path は root 配下の実ファイルで、非空・宣言 size/sha256 と実体が一致。
+    - kind=json/csv は EvidenceVerifier で内容条件 (schema 等) も検査する。
+    - task_id/input_version/spec_hash/run_id/attempt_no が付いていれば
+      対象と一致必須。期待値が指定された項目は欠落も不合格。
+    - 合格した実体は内容アドレスの保管先へ原子的に複製し artifact_ref に固定する
+      (検証後に元ファイルが変わっても、登録対象は検証した内容のまま)。
+    DB書込ロックの外で呼ぶこと。
+    """
+    from agent_large.verify.evidence import (
+        VERIFIER_VERSION, EvidenceSpec, EvidenceVerifier)
+
+    items = _evidence_items(evidence)
+    spec = evidence_spec or {}
+    if not isinstance(spec, dict):
+        raise EvidenceRequired("evidence_spec は dict でなければならない")
+    exp_iv = expected_input_version if expected_input_version is not None \
+        else spec.get("input_version")
+    exp_sh = expected_spec_hash if expected_spec_hash is not None \
+        else spec.get("spec_hash")
+    root = Path(root).resolve()
+    verifier = EvidenceVerifier(allowed_root=str(root))
+    records = []
+    for ev in items:
+        if ev.get("verified") is not True:
+            raise EvidenceRequired(
+                "全ての証拠で verified is True が必須（文字列等の真偽判定は不可）")
+        kind = ev.get("kind", "file")
+        if kind not in _EVIDENCE_KINDS:
+            raise EvidenceRequired(f"未知の証拠 kind: {kind!r}")
+        path = ev.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise EvidenceRequired("証拠 path は空でない文字列が必須")
+        digest = ev.get("sha256")
+        if not isinstance(digest, str) or len(digest) != 64 or \
+                any(c not in "0123456789abcdef" for c in digest.lower()):
+            raise EvidenceRequired("証拠には64桁hexのsha256が必須")
+        size = ev.get("size", ev.get("bytes"))
+        if type(size) is not int or size < 1:
+            raise EvidenceRequired("証拠 size は1以上の整数が必須（空成果物不可）")
+        if "task_id" in ev and ev["task_id"] != task_id:
+            raise EvidenceRequired("別タスクの証拠では完了できない")
+        for field, expected in (("input_version", exp_iv),
+                                ("spec_hash", exp_sh),
+                                ("run_id", run_id),
+                                ("attempt_no", attempt_no)):
+            if expected is not None and ev.get(field) != expected:
+                raise EvidenceRequired(
+                    f"証拠の {field} が対象と一致しない: {ev.get(field)!r}")
+        resolved = Path(path)
+        if not resolved.is_absolute():
+            resolved = root / resolved
+        spec_obj = EvidenceSpec(
+            path=str(resolved), kind=kind, min_size=1,
+            expected_size=size, expected_sha256=digest.lower(),
+            schema=ev.get("schema"),
+            required_keys=tuple(ev.get("required_keys") or ()),
+            required_columns=tuple(ev.get("required_columns") or ()),
+            min_rows=ev.get("min_rows"),
+            required_substrings=tuple(ev.get("required_substrings") or ()))
+        result = verifier.verify([spec_obj])
+        if not result.passed:
+            codes = ",".join(result.codes()) or result.verdict
+            raise EvidenceRequired(
+                f"証拠の実体検証に不合格 ({result.verdict}: {codes}): {path}")
+        artifact_ref = str(resolved)
+        if artifact_store:
+            store = Path(artifact_store)
+            store.mkdir(parents=True, exist_ok=True)
+            dest = store / digest.lower()
+            if not dest.exists():
+                data = resolved.read_bytes()
+                if hashlib.sha256(data).hexdigest() != digest.lower():
+                    raise EvidenceRequired("検証直後に証拠内容が変わった")
+                tmp = store / f".tmp-{uuid.uuid4().hex}"
+                try:
+                    tmp.write_bytes(data)
+                    os.replace(tmp, dest)
+                finally:
+                    if tmp.exists():
+                        tmp.unlink()
+            artifact_ref = str(dest)
+        records.append({
+            "task_id": task_id, "run_id": ev.get("run_id", run_id or ""),
+            "attempt_no": ev.get("attempt_no", attempt_no or 0),
+            "input_version": ev.get("input_version", exp_iv or ""),
+            "spec_hash": ev.get("spec_hash", exp_sh or ""),
+            "kind": kind, "artifact_ref": artifact_ref, "path": path,
+            "sha256": digest.lower(), "bytes": size, "size": size,
+            "verifier_version": VERIFIER_VERSION, "verdict": "verified",
+            "verified": True})
+    required = spec.get("required") or []
+    for req in required:
+        if not isinstance(req, dict):
+            raise EvidenceRequired("evidence_spec.required は dict の list")
+        matched = [r for r in records
+                   if (not req.get("kind") or r["kind"] == req["kind"])
+                   and (not req.get("path")
+                        or Path(r["path"]).name == Path(req["path"]).name)]
+        if not matched:
+            raise EvidenceRequired(f"必須成果物が不足: {req}")
+        if req.get("min_size") is not None and \
+                max(r["bytes"] for r in matched) < int(req["min_size"]):
+            raise EvidenceRequired(f"必須成果物のサイズ不足: {req}")
+    return records
 
 
 class Ledger:
@@ -155,9 +314,21 @@ class Ledger:
     これにより複数プロセス/スレッドからの並行書込でもハッシュ連鎖が分岐しない。
     """
 
-    def __init__(self, db_path: str, clock=time.time):
+    def __init__(self, db_path: str, clock=time.time, evidence_root=None,
+                 artifact_store=None):
         self.db_path = str(db_path)
         self._clock = clock
+        # 証拠の許可範囲。既定は台帳と同じディレクトリ配下。
+        if evidence_root is not None:
+            self.evidence_root = Path(evidence_root)
+        elif self.db_path != ":memory:":
+            self.evidence_root = Path(os.path.dirname(
+                os.path.abspath(self.db_path)))
+        else:
+            self.evidence_root = Path.cwd()
+        # 検証済み成果物の内容アドレス保管先。"" を渡すと複製しない。
+        self.artifact_store = (self.evidence_root / ".chronos-evidence"
+                               if artifact_store is None else artifact_store)
         if self.db_path != ":memory:":
             parent = os.path.dirname(os.path.abspath(self.db_path))
             os.makedirs(parent, exist_ok=True)
@@ -167,9 +338,22 @@ class Ledger:
         conn = self._mem or self._connect()
         try:
             conn.executescript(_SCHEMA)
+            self._migrate(conn)
         finally:
             if self._mem is None:
                 conn.close()
+
+    @staticmethod
+    def _migrate(conn) -> None:
+        """旧DBへ列を追加する。既存行は保持し、effects は protocol=1 のまま。"""
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(effects)")}
+        for name, decl in _EFFECT_COLUMNS.items():
+            if name not in cols:
+                conn.execute(f"ALTER TABLE effects ADD COLUMN {name} {decl}")
+        tcols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
+        if "evidence_spec" not in tcols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN evidence_spec "
+                         "TEXT NOT NULL DEFAULT ''")
 
     # -- 接続 -------------------------------------------------------------
     def _connect(self) -> sqlite3.Connection:
@@ -226,7 +410,7 @@ class Ledger:
             "INSERT INTO events(event_id,ts,component,type,task_id,epoch,"
             "payload,prev_hash,hash) VALUES(?,?,?,?,?,?,?,?,?)",
             (ev.event_id, ev.ts, ev.component, ev.type, ev.task_id, ev.epoch,
-             json.dumps(payload, ensure_ascii=False, sort_keys=True),
+             json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False),
              ev.prev_hash, ev.hash))
         return ev
 
@@ -277,15 +461,25 @@ class Ledger:
         d = dict(row)
         d["depends_on"] = json.loads(d["depends_on"])
         d["payload"] = json.loads(d["payload"])
+        raw_spec = d.get("evidence_spec") or ""
+        d["evidence_spec"] = json.loads(raw_spec) if raw_spec else None
         return d
 
     def create_task(self, task_id, title, domain="", state="ready",
                     depends_on=(), deadline=None, expected_value=1.0,
-                    burden_reduction=1.0, cost=1.0, payload=None) -> dict:
+                    burden_reduction=1.0, cost=1.0, payload=None,
+                    evidence_spec=None) -> dict:
         if not task_id or not str(task_id).strip():
             raise ValueError("task_id は必須")
         if state not in TASK_STATES:
             raise ValueError(f"未知の状態: {state}")
+        if state == "done":
+            raise EvidenceRequired(
+                "新規登録で done は不可。running から証拠検証を経て完了すること")
+        if evidence_spec is not None:
+            if not isinstance(evidence_spec, dict):
+                raise ValueError("evidence_spec は dict でなければならない")
+            _check_jsonable(evidence_spec, "evidence_spec")
         if float(cost) <= 0:
             raise ValueError("cost は正でなければならない")
         if float(expected_value) < 0 or float(burden_reduction) < 0:
@@ -302,11 +496,16 @@ class Ledger:
                 raise DuplicateTask(f"タスク重複: {task_id}")
             conn.execute(
                 "INSERT INTO tasks(task_id,title,domain,state,depends_on,deadline,"
-                "expected_value,burden_reduction,cost,payload,created_at,updated_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "expected_value,burden_reduction,cost,payload,evidence_spec,"
+                "created_at,updated_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (task_id, title, domain, state, json.dumps(deps), deadline,
                  float(expected_value), float(burden_reduction), float(cost),
-                 json.dumps(payload, ensure_ascii=False, sort_keys=True), now, now))
+                 json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                            allow_nan=False),
+                 json.dumps(evidence_spec, ensure_ascii=False, sort_keys=True,
+                            allow_nan=False) if evidence_spec else "",
+                 now, now))
             ev = self._append_event(conn, "KRN-01", "task_created", task_id,
                                     payload={"state": state, "domain": domain})
             conn.execute("UPDATE tasks SET revision=? WHERE task_id=?",
@@ -343,12 +542,51 @@ class Ledger:
             return [self._task_dict(r) for r in conn.execute(sql, args).fetchall()]
 
     def transition(self, task_id, new_state, *, lease: Lease | None = None,
-                   evidence=None, payload=None, component="KRN-01") -> dict:
+                   evidence=None, payload=None, component="KRN-01",
+                   evidence_root=None, expected_input_version=None,
+                   expected_spec_hash=None, run_id=None,
+                   attempt_no=None) -> dict:
         """状態遷移。lease 指定時は世代検証を同一トランザクション内で行い、
-        旧世代なら変更0で拒否する。done は検証済み証拠必須。同状態は冪等no-op。"""
+        旧世代なら変更0で拒否する。同状態は冪等no-op。
+
+        done は running からのみ。証拠の実体検証 (ファイル読取) は書込ロックの
+        外で行い、検証記録・done・イベントは同一トランザクションで確定する。
+        検証中にタスク状態/revision が変わっていたら変更0で拒否する。
+        """
         if new_state not in TASK_STATES:
             raise ValueError(f"未知の状態: {new_state}")
-        ev_items = _validate_evidence(evidence) if new_state == "done" else None
+        if payload:
+            _check_jsonable(payload, "transition payload")
+        records = None
+        seen_revision = None
+        if new_state == "done":
+            current = self.get_task(task_id)  # なければ TaskNotFound
+            if current["state"] == "done":
+                if evidence is not None:
+                    _verify_evidence(
+                        evidence, task_id=task_id,
+                        root=Path(evidence_root) if evidence_root
+                        else self.evidence_root,
+                        artifact_store=self.artifact_store,
+                        expected_input_version=expected_input_version,
+                        expected_spec_hash=expected_spec_hash,
+                        run_id=run_id, attempt_no=attempt_no,
+                        evidence_spec=current.get("evidence_spec"))
+                return current  # 完了済みへの再要求はイベント追加なし
+            if current["state"] != "running":
+                raise InvalidTransition(
+                    f"{current['state']} -> done は許可されない"
+                    "（完了は running からのみ）")
+            seen_revision = current["revision"]
+            records = _verify_evidence(
+                evidence, task_id=task_id,
+                root=Path(evidence_root) if evidence_root
+                else self.evidence_root,
+                artifact_store=self.artifact_store,
+                expected_input_version=expected_input_version,
+                expected_spec_hash=expected_spec_hash,
+                run_id=run_id, attempt_no=attempt_no,
+                evidence_spec=current.get("evidence_spec"))
         with self._write_txn() as conn:
             if lease is not None:
                 self._validate_lease(conn, lease)
@@ -361,20 +599,50 @@ class Ledger:
                 return self._task_dict(row)
             if new_state not in TRANSITIONS[cur]:
                 raise InvalidTransition(f"{cur} -> {new_state} は許可されない")
+            if records is not None and int(row["revision"]) != seen_revision:
+                raise InvalidTransition(
+                    "証拠検証中にタスクが変わったため完了を保留する")
             now = float(self._clock())
-            conn.execute("UPDATE tasks SET state=?, updated_at=? WHERE task_id=?",
-                         (new_state, now, task_id))
+            cur_update = conn.execute(
+                "UPDATE tasks SET state=?, updated_at=? "
+                "WHERE task_id=? AND state=?",
+                (new_state, now, task_id, cur))
+            if cur_update.rowcount != 1:
+                raise InvalidTransition("状態遷移の競合により変更0で保留する")
             body = {"from": cur, "to": new_state}
-            if ev_items is not None:
-                body["evidence"] = ev_items
+            if records is not None:
+                body["evidence"] = records
             if payload:
-                _check_jsonable(payload, "transition payload")
                 body["detail"] = payload
             ev = self._append_event(conn, component, "task_transition", task_id,
                                     epoch=lease.epoch if lease else 0, payload=body)
+            seq = self._seq_of(conn, ev)
             conn.execute("UPDATE tasks SET revision=? WHERE task_id=?",
-                         (self._seq_of(conn, ev), task_id))
+                         (seq, task_id))
+            if records is not None:
+                for rec in records:
+                    conn.execute(
+                        "INSERT INTO evidence_records(task_id,run_id,attempt_no,"
+                        "input_version,spec_hash,kind,artifact_ref,path,sha256,"
+                        "bytes,verifier_version,verdict,created_at,event_seq)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (task_id, rec["run_id"], rec["attempt_no"],
+                         rec["input_version"], rec["spec_hash"], rec["kind"],
+                         rec["artifact_ref"], rec["path"], rec["sha256"],
+                         rec["bytes"], rec["verifier_version"], rec["verdict"],
+                         now, seq))
         return self.get_task(task_id)
+
+    def list_evidence_records(self, task_id: str | None = None) -> list[dict]:
+        with self._read_conn() as conn:
+            if task_id is None:
+                rows = conn.execute(
+                    "SELECT * FROM evidence_records ORDER BY id").fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM evidence_records WHERE task_id=? ORDER BY id",
+                    (task_id,)).fetchall()
+        return [dict(r) for r in rows]
 
     # -- KRN-02 リース ------------------------------------------------------
     def acquire_lease(self, resource_id, worker_id, ttl_seconds,

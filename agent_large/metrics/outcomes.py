@@ -37,7 +37,7 @@ class Evidence:
 
     @property
     def is_substantive(self) -> bool:
-        return bool(self.path) and len(self.sha256) == 64 and self.verified
+        return bool(self.path) and len(self.sha256) == 64 and self.verified is True
 
 
 @dataclass(frozen=True)
@@ -79,9 +79,9 @@ def evaluate_outcomes(
             reasons.append("検証完了時刻なし")
         elif not (sleep_start <= o.verified_at < wake_at):
             reasons.append("睡眠区間外の検証完了")
-        if o.interventions != 0:
+        if type(o.interventions) is not int or o.interventions != 0:
             reasons.append(f"ユーザー介入{o.interventions}回")
-        if not o.independently_usable:
+        if o.independently_usable is not True:
             reasons.append("独立利用不可")
         if o.evidence is None or not o.evidence.is_substantive:
             reasons.append("実体証拠なし")

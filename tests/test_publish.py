@@ -200,7 +200,10 @@ class ExtractTest(unittest.TestCase):
         self.assertEqual(entry["path"], "core.py")
         self.assertEqual(entry["sha256"],
                          hashlib.sha256(b"VALUE = 1\n").hexdigest())
-        self.assertIn(".git", manifest["excluded"])
+        # 除外パスはマニフェストに列挙しない（件数のみ）
+        self.assertNotIn("excluded", manifest)
+        self.assertGreaterEqual(manifest["excluded_count"], 1)
+        self.assertIn(".git", result.excluded)
 
     def test_extraction_refuses_nonempty_dest_and_preserves_it(self):
         write(self.src, "core.py", "VALUE = 1\n")

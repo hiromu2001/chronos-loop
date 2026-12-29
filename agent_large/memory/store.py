@@ -11,11 +11,15 @@ Public Core: callers inject data; this module ships no personal data.
 """
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import re
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
+from contextlib import contextmanager
 from pathlib import Path
 
 from ..contracts.types import canonical, sha256_hex
@@ -120,9 +124,13 @@ class FourTierMemory:
         self._canonical: dict[str, CanonicalRecord] = {}
         self._semantic: dict[str, SemanticNode] = {}
         self._procedural: dict[str, ProceduralPointer] = {}
+        self._local_lock = threading.RLock()
+        self._lock_depth = 0
+        self._lock_fh = None
         if self.root:
             self.root.mkdir(parents=True, exist_ok=True)
-            self._load()
+            with self._locked():
+                self._load()
 
     # ---------- paths / pointers ----------
     def _path(self, layer: str) -> str:
@@ -135,31 +143,78 @@ class FourTierMemory:
             raise MemoryError_(f"unknown layer: {layer}")
         return Pointer(layer, self._path(layer), record_id)
 
+    @contextmanager
+    def _locked(self):
+        """ストア単位のプロセス間ロック（安定した別ファイル）。
+
+        同一インスタンス内の再入は深さで数え、flock は最外だけ取る。
+        複数書き手はロック内で最新状態を再読込してから書くため、
+        古いキャッシュによる上書き・連鎖破壊が起きない。"""
+        with self._local_lock:
+            if self.root is None or self._lock_depth:
+                self._lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth -= 1
+                return
+            self.root.mkdir(parents=True, exist_ok=True)
+            fh = open(self.root / ".memory.lock", "a+")
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX)
+                self._lock_fh = fh
+                self._lock_depth = 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth = 0
+                    self._lock_fh = None
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+            finally:
+                fh.close()
+
+    def _refresh(self) -> None:
+        """ロック保持中にディスクの最新状態へキャッシュを合わせる。"""
+        if self.root:
+            self._load()
+
     # ---------- Layer 1: episodic (immutable) ----------
     def append_episode(self, text: str, source: str = "",
                        record_id: str | None = None) -> Pointer:
         if not text or not text.strip():
             raise MemoryError_("episode text must be non-empty")
         rid = record_id or uuid.uuid4().hex
-        if rid in self._episodic_ids:
-            raise DuplicateRecord(f"episode id already exists: {rid}")
-        prev = self._episodic[-1].hash if self._episodic else ""
-        rec = EpisodicRecord(rid, text, source, prev_hash=prev)
-        rec.hash = rec.compute_hash()
-        self._episodic.append(rec)
-        self._episodic_ids.add(rid)
-        if self.root:
-            with open(self.root / "episodic.jsonl", "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(asdict(rec), ensure_ascii=False) + "\n")
+        with self._locked():
+            self._refresh()  # 末尾・ID集合を最新化してから連鎖する
+            if rid in self._episodic_ids:
+                raise DuplicateRecord(f"episode id already exists: {rid}")
+            prev = self._episodic[-1].hash if self._episodic else ""
+            rec = EpisodicRecord(rid, text, source, prev_hash=prev)
+            rec.hash = rec.compute_hash()
+            if self.root:
+                with open(self.root / "episodic.jsonl", "a",
+                          encoding="utf-8") as fh:
+                    fh.write(json.dumps(asdict(rec), ensure_ascii=False) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            self._episodic.append(rec)
+            self._episodic_ids.add(rid)
         return self.pointer("episodic", rid)
 
     def get_episode(self, record_id: str) -> EpisodicRecord:
-        for rec in self._episodic:
-            if rec.record_id == record_id:
-                return rec
+        with self._locked():
+            self._refresh()
+            for rec in self._episodic:
+                if rec.record_id == record_id:
+                    return rec
         raise KeyError(record_id)
 
     def verify_episodic_chain(self) -> bool:
+        with self._locked():
+            self._refresh()
+            return self._verify_chain_locked()
+
+    def _verify_chain_locked(self) -> bool:
         prev = ""
         for rec in self._episodic:
             if rec.prev_hash != prev or rec.hash != rec.compute_hash():
@@ -178,19 +233,26 @@ class FourTierMemory:
     # ---------- Layer 2: canonical state (one source per key) ----------
     def set_canonical(self, key: str, value, epoch: int,
                       evidence_ids=()) -> Pointer:
-        cur = self._canonical.get(key)
-        if cur is not None and epoch <= cur.epoch:
-            raise StaleEpoch(
-                f"key {key}: epoch {epoch} <= current {cur.epoch}; write refused")
-        self._canonical[key] = CanonicalRecord(
-            key, value, epoch, tuple(evidence_ids))
-        self._save_json("canonical.json",
-                        {k: asdict(v) for k, v in self._canonical.items()})
+        with self._locked():
+            self._refresh()  # 別書き手の新しい世代を見てから判定する
+            cur = self._canonical.get(key)
+            if cur is not None and epoch <= cur.epoch:
+                raise StaleEpoch(
+                    f"key {key}: epoch {epoch} <= current {cur.epoch}; "
+                    "write refused")
+            record = CanonicalRecord(key, value, epoch, tuple(evidence_ids))
+            new_state = dict(self._canonical)
+            new_state[key] = record
+            self._save_json("canonical.json",
+                            {k: asdict(v) for k, v in new_state.items()})
+            self._canonical = new_state  # 保存成功後にだけキャッシュ反映
         return self.pointer("canonical", key)
 
     def get_canonical(self, key: str, default=None):
-        rec = self._canonical.get(key)
-        return rec.value if rec else default
+        with self._locked():
+            self._refresh()
+            rec = self._canonical.get(key)
+            return rec.value if rec else default
 
     # ---------- Layer 3: semantic (supersede, never erase) ----------
     def add_semantic(self, kind: str, statement: str, evidence_ids=(),
@@ -198,29 +260,47 @@ class FourTierMemory:
         if not evidence_ids:
             raise MemoryError_("semantic node requires evidence_ids (provenance)")
         nid = node_id or uuid.uuid4().hex
-        if nid in self._semantic:
-            raise DuplicateRecord(nid)
-        self._semantic[nid] = SemanticNode(
-            nid, kind, statement, tuple(evidence_ids))
-        self._save_semantic()
+        with self._locked():
+            self._refresh()
+            if nid in self._semantic:
+                raise DuplicateRecord(nid)
+            new_state = dict(self._semantic)
+            new_state[nid] = SemanticNode(
+                nid, kind, statement, tuple(evidence_ids))
+            self._save_json("semantic.json",
+                            {k: asdict(v) for k, v in new_state.items()})
+            self._semantic = new_state
         return self.pointer("semantic", nid)
 
     def supersede_semantic(self, old_id: str, kind: str, statement: str,
                            evidence_ids=()) -> Pointer:
-        old = self._semantic.get(old_id)
-        if old is None:
-            raise KeyError(old_id)
-        if old.status != "active":
-            raise MemoryError_(f"node {old_id} already {old.status}")
-        ptr = self.add_semantic(kind, statement, evidence_ids)
-        old.status = "superseded"
-        old.superseded_by = ptr.record_id
-        self._save_semantic()
-        return ptr
+        if not evidence_ids:
+            raise MemoryError_("semantic node requires evidence_ids (provenance)")
+        with self._locked():
+            self._refresh()
+            old = self._semantic.get(old_id)
+            if old is None:
+                raise KeyError(old_id)
+            if old.status != "active":
+                raise MemoryError_(f"node {old_id} already {old.status}")
+            nid = uuid.uuid4().hex
+            new_state = dict(self._semantic)
+            new_state[nid] = SemanticNode(
+                nid, kind, statement, tuple(evidence_ids))
+            replaced = SemanticNode(
+                old.node_id, old.kind, old.statement, old.evidence_ids,
+                status="superseded", superseded_by=nid, ts=old.ts)
+            new_state[old_id] = replaced
+            self._save_json("semantic.json",
+                            {k: asdict(v) for k, v in new_state.items()})
+            self._semantic = new_state
+        return self.pointer("semantic", nid)
 
     def semantic_nodes(self, active_only: bool = True) -> list[SemanticNode]:
-        return [n for n in self._semantic.values()
-                if not active_only or n.status == "active"]
+        with self._locked():
+            self._refresh()
+            return [n for n in self._semantic.values()
+                    if not active_only or n.status == "active"]
 
     # ---------- Layer 4: procedural (pointer only, no body) ----------
     def add_procedural(self, rule_id: str, canonical_path: str,
@@ -229,17 +309,23 @@ class FourTierMemory:
             raise MemoryError_(
                 "procedural layer stores pointers only; rule body stays in "
                 "the canonical file and is read at execution time")
-        if rule_id in self._procedural:
-            raise DuplicateRecord(rule_id)
-        self._procedural[rule_id] = ProceduralPointer(
-            rule_id, canonical_path, trigger, title)
-        self._save_json("procedural.json",
-                        {k: asdict(v) for k, v in self._procedural.items()})
+        with self._locked():
+            self._refresh()
+            if rule_id in self._procedural:
+                raise DuplicateRecord(rule_id)
+            new_state = dict(self._procedural)
+            new_state[rule_id] = ProceduralPointer(
+                rule_id, canonical_path, trigger, title)
+            self._save_json("procedural.json",
+                            {k: asdict(v) for k, v in new_state.items()})
+            self._procedural = new_state
         return Pointer("procedural", canonical_path, rule_id)
 
     def resolve_procedural(self, rule_id: str, reader=None) -> str:
         """Read the rule from its canonical file at execution time."""
-        p = self._procedural.get(rule_id)
+        with self._locked():
+            self._refresh()
+            p = self._procedural.get(rule_id)
         if p is None:
             raise KeyError(rule_id)
         if reader is not None:
@@ -252,6 +338,13 @@ class FourTierMemory:
         qt = _tokens(query)
         if not qt:
             return []
+        with self._locked():
+            self._refresh()
+            return self._search_locked(query, layers, limit,
+                                       include_superseded)
+
+    def _search_locked(self, query, layers, limit, include_superseded):
+        qt = _tokens(query)
         hits: list[SearchHit] = []
 
         def consider(layer, rid, text):
@@ -286,38 +379,75 @@ class FourTierMemory:
 
     # ---------- persistence ----------
     def _save_json(self, name, obj):
-        if self.root:
-            (self.root / name).write_text(
-                json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
+        """同一ディレクトリ内の一時ファイルから原子的に置換する。"""
+        if not self.root:
+            return
+        target = self.root / name
+        tmp = self.root / f".{name}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(obj, ensure_ascii=False, indent=1))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
 
     def _save_semantic(self):
         self._save_json("semantic.json",
                         {k: asdict(v) for k, v in self._semantic.items()})
 
     def _load(self):
+        """ディスク状態を丸ごと読み直す。破損は空データで上書きせず例外。
+
+        追記ファイルの途中破損・JSON破損・ID重複・連鎖不一致はすべて
+        ImmutableViolation として止め、書き手が正常データで潰さない。"""
+        episodic: list[EpisodicRecord] = []
+        episodic_ids: set = set()
         ep = self.root / "episodic.jsonl"
         if ep.exists():
             prev = ""
-            for line in ep.read_text(encoding="utf-8").splitlines():
+            for lineno, line in enumerate(
+                    ep.read_text(encoding="utf-8").splitlines(), 1):
                 if not line.strip():
                     continue
-                rec = EpisodicRecord(**json.loads(line))
+                try:
+                    rec = EpisodicRecord(**json.loads(line))
+                except (ValueError, TypeError) as exc:
+                    raise ImmutableViolation(
+                        f"episodic record corrupt at line {lineno}") from exc
+                if rec.record_id in episodic_ids:
+                    raise ImmutableViolation(
+                        f"duplicate episode id: {rec.record_id}")
                 if rec.prev_hash != prev or rec.hash != rec.compute_hash():
                     raise ImmutableViolation(
                         f"episodic chain broken at {rec.record_id}")
                 prev = rec.hash
-                self._episodic.append(rec)
-                self._episodic_ids.add(rec.record_id)
+                episodic.append(rec)
+                episodic_ids.add(rec.record_id)
+        loaded = {}
         for name, cls, attr, key in (
                 ("canonical.json", CanonicalRecord, "_canonical", "key"),
                 ("semantic.json", SemanticNode, "_semantic", "node_id"),
                 ("procedural.json", ProceduralPointer, "_procedural", "rule_id")):
             f = self.root / name
+            store = {}
             if f.exists():
-                data = json.loads(f.read_text(encoding="utf-8"))
-                store = {}
-                for v in data.values():
-                    if "evidence_ids" in v:
-                        v["evidence_ids"] = tuple(v["evidence_ids"])
-                    store[v[key]] = cls(**v)
-                setattr(self, attr, store)
+                try:
+                    data = json.loads(f.read_text(encoding="utf-8"))
+                    if not isinstance(data, dict):
+                        raise ValueError("not an object")
+                    for v in data.values():
+                        if not isinstance(v, dict):
+                            raise ValueError("record is not an object")
+                        v = dict(v)
+                        if "evidence_ids" in v:
+                            v["evidence_ids"] = tuple(v["evidence_ids"])
+                        if v[key] in store:
+                            raise ValueError(f"duplicate id: {v[key]}")
+                        store[v[key]] = cls(**v)
+                except (ValueError, TypeError, KeyError) as exc:
+                    raise ImmutableViolation(
+                        f"memory file corrupt: {name}") from exc
+            loaded[attr] = store
+        # 全ファイルが読めた時だけキャッシュを差し替える
+        self._episodic, self._episodic_ids = episodic, episodic_ids
+        for attr, store in loaded.items():
+            setattr(self, attr, store)

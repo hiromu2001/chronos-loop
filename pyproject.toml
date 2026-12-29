@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chronos-loop"
+version = "0.1.0"
+description = "Local loop-engineering harness: ledger, two-phase runner, domain adapters, morning reports"
+requires-python = ">=3.10"
+# ローカルコアは標準ライブラリのみで動く。PyYAML は YAML 形式の
+# ルーティング設定を読む場合だけ必要（JSON 設定は不要）。
+dependencies = []
+
+[project.optional-dependencies]
+yaml = ["PyYAML>=6.0"]
+# テストに必要な依存。bwrap（Bubblewrap）はシステム側の任意依存で、
+# 無い/実隔離できない環境では外部スキルが無効になる（doctor で確認）。
+test = ["PyYAML>=6.0"]
+
+[tool.setuptools.packages.find]
+include = ["agent_large*"]

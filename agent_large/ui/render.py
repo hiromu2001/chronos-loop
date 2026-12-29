@@ -44,8 +44,10 @@ _CSS = (
 
 def _approval_html(a: dict) -> str:
     sha = _e(a["payload_sha"])
+    kind = {"gate": "要承認", "user_fact": "要回答",
+            "reconcile": "照合待ち"}.get(a.get("kind", "other"), "要判断")
     return (
-        f"<li>【{_e(a['domain_label'])}】{_e(a['title'])}"
+        f"<li>[{_e(kind)}]【{_e(a['domain_label'])}】{_e(a['title'])}"
         + (f"／リスク: {_e(a['risk'])}" if a.get("risk") else "")
         + f' <button type="button" disabled data-payload-sha="{sha}"'
         ' title="承認はペイロードSHA束縛トークンを通す前提の表示のみ">承認（表示のみ）</button>'
@@ -75,7 +77,18 @@ def render_html(dashboard: dict, title: str = "一覧画面") -> str:
         f"着手可能{c['ready']}／失敗{c['failed']}）／承認待ち{ov['approval_count']}件／"
         f"稼働ループ{ov['running_loop_count']}件</p>"
     )
-    parts.append(f"<h3>夜間成果（{ov['night_result_count']}件）</h3><ul>")
+    if ov.get("status") == "waiting":
+        parts.append("<p>待機中（実行中・着手可能なタスクはありません）</p>")
+    if ov.get("warning_count"):
+        parts.append(f'<p class="disabled">⚠️読取警告{ov["warning_count"]}件'
+                     "（0件正常とは扱いません）</p>")
+    if ov.get("unknown_domain_task_count"):
+        parts.append(f'<p class="disabled">⚠️分野不明{ov["unknown_domain_task_count"]}件'
+                     "（総数には含みます）</p>")
+    if ov.get("night_result_count") is None:
+        parts.append("<h3>夜間成果（未測定）</h3><ul>")
+    else:
+        parts.append(f"<h3>夜間成果（{ov['night_result_count']}件）</h3><ul>")
     for n in ov["night_results"]:
         parts.append(
             f"<li>【{_e(n['domain_label'])}】{_e(n['title'])}"
@@ -89,7 +102,7 @@ def render_html(dashboard: dict, title: str = "一覧画面") -> str:
             f"<li>【{_e(loop['domain_label'])}】{_e(loop['title'] or loop['loop_id'])}"
             f"（{_e(loop['state'])}）</li>"
         )
-    parts.append("</ul><h3>承認待ち（1か所集約）</h3><ul>")
+    parts.append("</ul><h3>要判断（1か所集約）</h3><ul>")
     parts.extend(_approval_html(a) for a in ov["approvals"])
     parts.append("</ul>")
     parts.append(
@@ -121,7 +134,7 @@ def render_html(dashboard: dict, title: str = "一覧画面") -> str:
             )
         parts.append("</ul>")
         if tab["approvals"]:
-            parts.append("<h4>承認待ち</h4><ul>")
+            parts.append("<h4>要判断</h4><ul>")
             parts.extend(_approval_html(a) for a in tab["approvals"])
             parts.append("</ul>")
         parts.append("</details></section>")

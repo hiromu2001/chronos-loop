@@ -15,22 +15,22 @@
 - `domains/` DOM-01 7分野アダプタ
 - `ui/` UIX-01 一覧画面・ダイジェスト・実データ接続（`ui/live.py`、生成物はcore外）
 - `publish/` PUB-01 公開走査・クリーン抽出（公開自体はユーザー承認ゲート）
-- `prodshadow/` 本番シャドウ接続（担当A）: 本番キュー読取専用・隔離複製/照合・差分照合・次アクション影生成・14日ベースライン。状態は `ops/agent-large-shadow/`（本番には書かない、停止は enabled.shadow=0）
+- `prodshadow/` シャドウ接続: キュー読取専用・隔離複製/照合・差分照合・次アクション影生成・14日ベースライン。状態は指定した状態ディレクトリだけに書く（元のキューには書かない、停止は enabled.shadow=0）
 - `metrics/` INIT-11 基準値計測、`bridge/` INIT-12 移行、`integration/` INIT-13 統合検査
 
 ## ドキュメント
 - `docs/ARCHITECTURE.md` 構成概要・不変原則・データの流れ
-- `docs/OPERATIONS.md` 実データ接続・評価計測・強制終了6地点試験の運用手順
+- `docs/OPERATIONS.md` 一覧画面・評価計測・実行直前ゲート・強制終了6地点試験の運用手順
+- `docs/REQUIREMENTS.md` 動作環境（Linux / Python / fcntl / PyYAML / Bubblewrap）
 
-## 実データ接続・計測（送信・公開なし）
+## 動かしてみる（実データなし・送信なし）
 ```sh
-cd ~/agent-workspace
-python3 -m agent_large.ui.live --date-label "2030-01-15"   # 一覧画面＋朝夜ダイジェスト生成
-python3 -m agent_large.metrics.collector                   # 評価計測スナップショット追記
+sh examples/quickstart.sh                                   # 架空入力で一通り実行
+python3 -m agent_large.ui.live --queue examples/work-queue.example.md --out agent-large-live
+python3 -m agent_large.metrics.collector --queue examples/work-queue.example.md
 ```
 
 ## テスト
 ```sh
-cd ~/agent-workspace
-python3 -m unittest discover -s tests -t .
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -t .
 ```
