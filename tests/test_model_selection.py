@@ -63,10 +63,11 @@ def muse_only_profile():
     }
 
 
-def run_cli(root, operation, payload=None, scope="default", raw=None):
+def run_cli(root, operation, payload=None, scope="default", raw=None,
+            extra_args=()):
     proc = subprocess.run(
         [sys.executable, "-B", str(SCRIPT), operation, "--json",
-         "--root", str(root), "--scope", scope],
+         "--root", str(root), "--scope", scope, *extra_args],
         input=raw if raw is not None else json.dumps(payload or {}),
         text=True, capture_output=True, cwd=ROOT)
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
@@ -331,7 +332,8 @@ class PlanConversionTest(unittest.TestCase):
         self.assertIs(same_model(profile, "a", "b"), False)
         self.assertIsNone(same_model(profile, "a", "a_elsewhere"))
         self.assertIs(same_model(profile, MUSE_TARGET, MUSE_TARGET), True)
-        self.assertIs(same_model(profile, MUSE_TARGET, "a"), False)
+        # muse.identity 未設定では外部候補との同一性は不明 (None)
+        self.assertIsNone(same_model(profile, MUSE_TARGET, "a"))
 
     def test_distinct_reviewer_required_rejects_same_model_profile(self):
         profile = design_profile()
@@ -384,13 +386,23 @@ class CliContractTest(unittest.TestCase):
             self.assertEqual(code, 3)
             self.assertEqual(out["reason_code"], "prepare_plan_only")
             self.assertTrue(out["plan"]["plan_only"])
+            # auth_check 許可なしでは状態確認を起動しない
             code, out = run_cli(root, "verify", {"connection_id": "one"})
+            self.assertEqual((code, out["reason_code"]),
+                             (3, "auth_check_not_approved"))
+            # 許可があっても未登録アダプターは unverified のまま
+            code, out = run_cli(
+                root, "verify", {"connection_id": "one"},
+                extra_args=("--host-consent", "auth_check:one"))
             self.assertEqual((code, out["reason_code"]), (3, "unverified"))
             code, out = run_cli(root, "prepare", {})
             self.assertEqual(code, 2)  # 接続ID必須
             after = sorted(str(p.relative_to(root))
                            for p in Path(root).rglob("*"))
-            self.assertEqual(before, after)  # 探索・導入・記録なし
+            # prepare と許可なし verify は探索・導入・記録なし。
+            # 増えてよいのは argv 許可の記録 (consent) だけ。
+            self.assertEqual(
+                [p for p in after if "consent" not in p], before)
 
     def test_plan_is_held_while_unverified(self):
         with tempfile.TemporaryDirectory() as root:

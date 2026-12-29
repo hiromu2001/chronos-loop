@@ -37,7 +37,7 @@ __all__ = [
     "PREFERENCES", "BILLING_VALUES", "ON_UNAVAILABLE_VALUES", "ROLE_MODES",
     "EFFORTS", "SCHEMA_VERSION",
     "ProfileError", "RevisionConflict",
-    "validate_profile", "ProfileStore",
+    "validate_profile", "ProfileStore", "muse_enabled",
     "to_routing_policy_dict", "execution_plan", "same_model",
 ]
 
@@ -150,9 +150,11 @@ def _optional_bool(raw: dict, name: str, default: bool, where: str) -> bool:
 
 _TOP_FIELDS = {"schema_version", "revision", "preference", "allow_metered",
                "require_distinct_reviewer", "connections", "candidates",
-               "roles", "custom_order", "muse_only", "memo", "notes"}
+               "roles", "custom_order", "muse_only", "muse", "memo", "notes"}
 _CONNECTION_FIELDS = {"adapter", "billing", "label", "display_name",
-                      "enabled", "memo", "notes"}
+                      "enabled", "origin", "memo", "notes"}
+_MUSE_FIELDS = {"enabled", "identity"}
+CONNECTION_ORIGINS = ("manual", "detected")
 _CANDIDATE_FIELDS = {"connection", "model", "aliases", "label",
                      "display_name", "enabled", "memo", "notes"}
 _ROLE_FIELDS = {"mode", "target", "effort", "reason", "on_unavailable",
@@ -275,6 +277,21 @@ def validate_profile(data, *, allow_incomplete: bool = False) -> dict:
         data, "require_distinct_reviewer", False, "profile")
     muse_only = _optional_bool(data, "muse_only", False, "profile")
 
+    # --- muse (ホスト自身を一級候補として扱う。identity は任意) ---
+    raw_muse = data.get("muse") or {}
+    if not isinstance(raw_muse, dict):
+        raise ProfileError("muse: 辞書であること")
+    _reject_unknown(raw_muse, _MUSE_FIELDS, "muse")
+    muse_identity = raw_muse.get("identity")
+    if muse_identity is not None:
+        muse_identity = _check_identifier(
+            muse_identity, "muse.identity", allow_slash_colon=True)
+    muse_block = {
+        # muse_only=true なら muse.enabled=true に揃える
+        "enabled": muse_only or _optional_bool(raw_muse, "enabled", False, "muse"),
+        "identity": muse_identity,
+    }
+
     # --- connections ---
     raw_connections = data.get("connections") or {}
     if not isinstance(raw_connections, dict):
@@ -293,7 +310,11 @@ def validate_profile(data, *, allow_incomplete: bool = False) -> dict:
         if billing is not None and billing not in BILLING_VALUES:
             raise ProfileError(
                 f"{where}.billing: 未知 {billing!r} (許容 {BILLING_VALUES} または null)")
-        entry = {"adapter": adapter, "billing": billing,
+        origin = raw.get("origin") or "manual"
+        if origin not in CONNECTION_ORIGINS:
+            raise ProfileError(
+                f"{where}.origin: 未知 {origin!r} (許容 {CONNECTION_ORIGINS})")
+        entry = {"adapter": adapter, "billing": billing, "origin": origin,
                  "enabled": _optional_bool(raw, "enabled", True, where)}
         for name in ("label", "display_name", "memo", "notes"):
             if name in raw and raw[name] is not None:
@@ -418,6 +439,7 @@ def validate_profile(data, *, allow_incomplete: bool = False) -> dict:
         "allow_metered": allow_metered,
         "require_distinct_reviewer": require_distinct,
         "muse_only": muse_only,
+        "muse": muse_block,
         "connections": connections,
         "candidates": candidates,
         "roles": roles,
@@ -437,6 +459,16 @@ def validate_profile(data, *, allow_incomplete: bool = False) -> dict:
     return out
 
 
+def muse_enabled(profile) -> bool:
+    """Muse が候補として有効か (muse_only または muse.enabled)。"""
+    if not isinstance(profile, dict):
+        return False
+    if profile.get("muse_only"):
+        return True
+    muse = profile.get("muse")
+    return bool(isinstance(muse, dict) and muse.get("enabled"))
+
+
 # ---------------------------------------------------------------------------
 # 同一モデル判定
 # ---------------------------------------------------------------------------
@@ -445,6 +477,8 @@ def same_model(profile, cand_a, cand_b):
     """2候補が同一モデルか。True / False / 不明なら None。
 
     同一 connection+model、または aliases の一致で True。@muse 同士は True。
+    @muse と外部候補は muse.identity が未設定なら不明 (None)、設定済みなら
+    相手の model / aliases との一致で判定する。
     候補がプロファイルに無い・モデル名が同じでも接続が違う場合は不明 (None)。
     """
     if cand_a is None or cand_b is None:
@@ -452,7 +486,18 @@ def same_model(profile, cand_a, cand_b):
     if cand_a == MUSE_TARGET and cand_b == MUSE_TARGET:
         return True
     if cand_a == MUSE_TARGET or cand_b == MUSE_TARGET:
-        return False
+        # Muse の実体モデル (identity) が未設定なら同一性は不明。
+        # 設定済みなら相手候補の model / aliases と一致するかで判定する。
+        identity = ((profile or {}).get("muse") or {}).get("identity") \
+            if isinstance((profile or {}).get("muse"), dict) else None
+        if not identity:
+            return None
+        other = cand_b if cand_a == MUSE_TARGET else cand_a
+        cand = ((profile or {}).get("candidates") or {}).get(other)
+        if not isinstance(cand, dict) or not cand.get("model"):
+            return None
+        names = {cand["model"], *(cand.get("aliases") or [])}
+        return identity in names
     if cand_a == cand_b:
         return True
     candidates = (profile or {}).get("candidates") or {}
@@ -535,7 +580,12 @@ def execution_plan(profile, ready=None, *, ready_candidates=None) -> dict:
         effort = entry.get("effort")
         roles_out[role] = {
             "target": target,
-            "effort": effort if effort is not None else "medium",
+            "executor_kind": ("host" if target == MUSE_TARGET
+                              else "external" if target else None),
+            # Muse の思考量は指定なし (null) をそのまま保持する
+            # (ホストの思考量はこの仕組みから操作できないため)。
+            "effort": effort if target == MUSE_TARGET or effort is not None
+                      else "medium",
             "effort_specified": effort is not None,
             "mode": entry.get("mode", "manual"),
             "on_unavailable": entry.get("on_unavailable", "ask"),
@@ -552,7 +602,7 @@ def execution_plan(profile, ready=None, *, ready_candidates=None) -> dict:
         if not entry.get("enabled", True):
             reason = "disabled"
         elif prof.get("require_distinct_reviewer") and role == "review" \
-                and impl_target and impl_target != MUSE_TARGET:
+                and impl_target:
             same = same_model(prof, impl_target, target)
             if same is True:
                 reason = "distinct_reviewer_required"
@@ -617,7 +667,8 @@ def _reject_constant(value):
     raise ProfileError(f"不正な JSON 定数: {value}")
 
 
-_STRIP_KEYS = {"memo", "notes", "history"}
+_STRIP_KEYS = {"memo", "notes", "history", "runtime", "discovery",
+               "consent", "pending", "grants", "realpath", "sha256"}
 
 
 def _strip_export_fields(obj):
@@ -649,6 +700,16 @@ class ProfileStore:
         self.profile_path = self.dir / "profile.local.json"
         self.draft_path = self.dir / "draft.local.json"
         self.runtime_path = self.dir / "runtime.local.json"
+        self.discovery_path = self.dir / "discovery.local.json"
+        self.consent_path = self.dir / "consent.local.json"
+        self.pending_path = self.dir / "pending.local.json"
+        # VM内だけの状態ファイル (export しない・import 時に削除する)
+        self.local_state_paths = {
+            "runtime": self.runtime_path,
+            "discovery": self.discovery_path,
+            "consent": self.consent_path,
+            "pending": self.pending_path,
+        }
         self._lock_path = self.dir / ".profile.lock"
 
     # -- 内部 ------------------------------------------------------------
@@ -795,6 +856,53 @@ class ProfileStore:
             except FileNotFoundError:
                 pass
 
+    # -- VM内状態 (discovery / consent / pending) ----------------------------
+    # パス・ハッシュ・許可・保留記録はここだけに置く。profile にも
+    # export にも入れない。ファイル 0600 / ディレクトリ 0700 は共通処理。
+    def load_local_state(self, name: str):
+        path = self.local_state_paths[name]
+        raw = self._read_json(path)
+        if raw is None:
+            return None
+        if not isinstance(raw, dict):
+            raise ProfileError(f"{path.name}: 辞書であること")
+        return raw
+
+    def save_local_state(self, name: str, data: dict) -> dict:
+        if not isinstance(data, dict):
+            raise ProfileError(f"{name}: 辞書であること")
+        with self._locked():
+            self._atomic_write(self.local_state_paths[name],
+                               copy.deepcopy(data))
+        return copy.deepcopy(data)
+
+    def clear_local_state(self, name: str | None = None) -> None:
+        names = [name] if name else list(self.local_state_paths)
+        with self._locked():
+            for key in names:
+                try:
+                    self.local_state_paths[key].unlink()
+                except FileNotFoundError:
+                    pass
+
+    def load_discovery(self):
+        return self.load_local_state("discovery")
+
+    def save_discovery(self, data: dict) -> dict:
+        return self.save_local_state("discovery", data)
+
+    def load_consent(self):
+        return self.load_local_state("consent")
+
+    def save_consent(self, data: dict) -> dict:
+        return self.save_local_state("consent", data)
+
+    def load_pending(self):
+        return self.load_local_state("pending")
+
+    def save_pending(self, data: dict) -> dict:
+        return self.save_local_state("pending", data)
+
     # -- 書き出し / 取り込み -----------------------------------------------
     def export_profile(self) -> dict:
         """持ち出してよい設定だけを返す (認証・履歴・メモ除外)。
@@ -810,7 +918,7 @@ class ProfileStore:
         return validate_profile(exported, allow_incomplete=False)
 
     def import_profile(self, data, expected_revision=None) -> dict:
-        """検証して取り込む。allow_metered=False に戻し runtime を無効化。
+        """検証して取り込む。allow_metered=False に戻し VM内状態を全削除。
 
         取り込みを契機にコマンドは実行しない。再確認が必要な状態になる。
         """
@@ -821,9 +929,7 @@ class ProfileStore:
         cleaned["allow_metered"] = False
         saved = self._save(self.profile_path, cleaned, expected_revision,
                            allow_incomplete=False)
-        with self._locked():
-            try:
-                self.runtime_path.unlink()
-            except FileNotFoundError:
-                pass
+        # runtime / discovery / consent / pending は持ち込まない。
+        # origin=detected の接続も not_probed として扱い直す。
+        self.clear_local_state()
         return saved

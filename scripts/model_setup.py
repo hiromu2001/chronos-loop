@@ -4,7 +4,7 @@
     python3 scripts/model_setup.py <操作> --json --root . --scope default
 
 操作: show / preview / recommend / apply / prepare / verify / plan /
-      run-stage / resume / export / import
+      run-stage / resume / export / import / detect / consent
 標準入力からJSONオブジェクトを1件受け、標準出力にJSONを1件だけ返す。
 共通結果は status / reason_code / revision / roles / next_actions を含む。
 終了コード: 成功0 / 内部失敗1 / 入力不正2 / 保留3 / 版競合4。
@@ -17,6 +17,12 @@
 - run-stage は実行器が未登録のため、外部担当は保留、@muse 担当は
   pending_host として保留する。実接続は権限のある環境のアダプターで行う。
 - 設定内に認証情報を持たせない。出力からも秘密らしいキーは除く。
+- 既存CLIの検出・状態確認・外部送信は段階制の許可が要る。許可を
+  付与できるのはホストが組み立てる argv ``--host-consent`` だけ
+  (local_probe:<系統> / auth_check:<接続> / send:<接続>)。
+  検出では起動・ログイン・通信をせず、選ばれていない系統は調べない。
+  Muse 自身も初回選択・推奨・保存・実行計画で一級候補として扱い、
+  Muse担当は pending_host (ホストが今やる合図) として保留する。
 """
 from __future__ import annotations
 
@@ -25,6 +31,7 @@ import copy
 import inspect
 import json
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -33,7 +40,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 OPERATIONS = ("show", "preview", "recommend", "apply", "prepare", "verify",
-              "plan", "run-stage", "resume", "export", "import")
+              "plan", "run-stage", "resume", "export", "import",
+              "detect", "consent")
 
 EXIT_OK = 0
 EXIT_INTERNAL = 1
@@ -48,6 +56,9 @@ _SELF_DECLARED_KEYS = {
     "execute_approved", "execution_approved", "send_approved",
     "billing_approved", "ready", "verified", "authenticated",
     "connection_ready", "runtime", "runtime_state",
+    "host_consent", "consent_grants", "grants", "send_approved",
+    "auth_check_approved", "local_probe_approved", "discovery",
+    "pending", "realpath", "sha256",
 }
 # 出力に含めないキー（認証情報・端末固有情報）。
 _SECRET_KEYS = {
@@ -227,10 +238,11 @@ class _Unavailable(Exception):
 
 def _load_modules():
     try:
-        from agent_large.airoute import adapters, profile, selection, workflow
+        from agent_large.airoute import (adapters, consent, discovery,
+                                         profile, selection, workflow)
     except Exception as exc:  # 未統合・破損時は内部失敗として正直に返す
         raise _Unavailable(str(exc)) from exc
-    return profile, selection, adapters, workflow
+    return profile, selection, adapters, workflow, consent, discovery
 
 
 def _store(profile_mod, root, scope):
@@ -317,6 +329,243 @@ def _diff_roles(before, after):
     return _scrub(diff)
 
 
+
+# --------------------------------------------------------------------------
+# 既存CLI検出・段階制許可・Muse選択肢
+# --------------------------------------------------------------------------
+
+def _now(ctx):
+    return float(ctx["now"]) if ctx.get("now") is not None else time.time()
+
+
+def _saved_or_draft(ctx):
+    return _load_profile(ctx["store"]) or _load_draft(ctx["store"])
+
+
+def _muse_enabled(ctx, profile):
+    fn = getattr(ctx["profile"], "muse_enabled", None)
+    if callable(fn):
+        return bool(fn(profile or {}))
+    return bool((profile or {}).get("muse_only"))
+
+
+def _choices(ctx, profile):
+    """初回選択肢。先頭は必ず Muse (追加接続なし・追加費用なし)。"""
+    discovery = ctx["discovery"]
+    selected = set(discovery.selected_families(profile or {}))
+    entries = discovery.load_entries(ctx["store"])
+    choices = [{
+        "id": "@muse", "kind": "host",
+        "label": "Muse（このアシスタント自身）",
+        "status": "ready_host", "needs_connection": False,
+        "extra_cost": "none",
+        "selected": _muse_enabled(ctx, profile),
+    }]
+    for family in ("chatgpt", "claude", "google", "other"):
+        fam_entries = [e for e in entries.values()
+                       if isinstance(e, dict) and e.get("family") == family
+                       and e.get("state") != "not_probed"]
+        if any(e.get("found") for e in fam_entries):
+            status = "detected"
+        elif any(e.get("state") == "not_found" for e in fam_entries):
+            status = "not_found"
+        elif family in selected:
+            status = "selected_not_probed"
+        else:
+            status = "not_selected"
+        choices.append({
+            "id": family, "kind": "family",
+            "label": discovery.FAMILY_LABELS[family],
+            "status": status, "needs_connection": True,
+            "selected": family in selected,
+        })
+    choices.append({"id": "later", "kind": "later", "label": "あとで設定",
+                    "status": "available", "needs_connection": False,
+                    "selected": False})
+    return choices
+
+
+def _detection_block(ctx, profile):
+    """検出の現在地。ここでは which も stat もしない (表示だけ)。"""
+    discovery = ctx["discovery"]
+    selected = discovery.selected_families(profile or {})
+    known_selected = [f for f in selected if f != "other"]
+    entries = discovery.load_entries(ctx["store"])
+    probed = {aid: discovery.sanitized_entry(e)
+              for aid, e in entries.items()
+              if isinstance(e, dict) and e.get("state") != "not_probed"}
+    if not selected:
+        return {"state": "nothing_selected", "selected_families": [],
+                "needs_consent": None, "question": None, "entries": {}}
+    if not known_selected:
+        return {"state": "no_known_cli", "selected_families": selected,
+                "needs_consent": None, "question": None, "entries": probed}
+    if probed:
+        state = "detected" if any(e.get("found") for e in probed.values()) \
+            else "not_found"
+        return {"state": state, "selected_families": selected,
+                "needs_consent": None, "question": None, "entries": probed}
+    labels = "・".join(discovery.FAMILY_LABELS[f] for f in known_selected)
+    return {
+        "state": "not_probed", "selected_families": selected,
+        "needs_consent": "local_probe",
+        "question": (f"{labels}のCLIがこのVMにあるか確認していい？"
+                     "起動・ログイン・通信はしないで、置き場所を見るだけだよ。"),
+        "entries": {},
+    }
+
+
+def _runtime_map(ctx, profile):
+    """確認済み状態 (候補ID→状態)。入力の自己申告は使わない。
+
+    adapter / billing が確認時と変わった接続の状態は無効として落とす。
+    """
+    if ctx.get("runtime") is not None:
+        return dict(ctx["runtime"])
+    raw = ctx["store"].load_runtime() or {}
+    candidates = raw.get("candidates")
+    if not isinstance(candidates, dict):
+        # 旧形式 (候補ID→状態の平坦な辞書) も読む
+        candidates = {k: v for k, v in raw.items() if isinstance(v, str)}
+        meta = {}
+    else:
+        meta = raw.get("connections") or {}
+    out = {}
+    conns = (profile or {}).get("connections") or {}
+    cand_map = (profile or {}).get("candidates") or {}
+    for cand_id, status in candidates.items():
+        conn_id = (cand_map.get(cand_id) or {}).get("connection")
+        recorded = meta.get(conn_id) if conn_id else None
+        if recorded is not None:
+            conn = conns.get(conn_id) or {}
+            if recorded.get("adapter") != conn.get("adapter") or \
+                    recorded.get("billing") != conn.get("billing"):
+                continue
+        out[str(cand_id)] = status
+    return out
+
+
+def _save_runtime(ctx, profile, updates):
+    raw = ctx["store"].load_runtime() or {}
+    candidates = raw.get("candidates")
+    if not isinstance(candidates, dict):
+        candidates = {k: v for k, v in raw.items() if isinstance(v, str)}
+    candidates.update(updates)
+    conns = (profile or {}).get("connections") or {}
+    meta = {cid: {"adapter": c.get("adapter"), "billing": c.get("billing")}
+            for cid, c in conns.items() if isinstance(c, dict)}
+    ctx["store"].save_runtime({"candidates": candidates, "connections": meta})
+
+
+def _send_approved_set(ctx, profile):
+    consent = ctx["consent"]
+    approved = set()
+    for conn_id in ((profile or {}).get("connections") or {}):
+        if consent.find_grant(ctx["store"], profile, "send", conn_id,
+                              now=_now(ctx)):
+            approved.add(conn_id)
+    return approved
+
+
+def _mark_changed(ctx, profile, adapter):
+    """実行ファイルの同一性が変わったら changed にし、許可を失効させる。"""
+    entries = ctx["discovery"].load_entries(ctx["store"])
+    if adapter in entries:
+        entries[adapter] = {**entries[adapter], "state": "changed",
+                            "reason_code": "binary_changed"}
+        data = ctx["store"].load_discovery() or {}
+        data["entries"] = entries
+        ctx["store"].save_discovery(data)
+    targets = [cid for cid, conn in
+               ((profile or {}).get("connections") or {}).items()
+               if isinstance(conn, dict) and conn.get("adapter") == adapter]
+    if targets:
+        ctx["consent"].invalidate_consent(
+            ctx["store"], kinds=("auth_check", "send"), targets=targets)
+
+
+def _identity_check(ctx, profile):
+    """候補の実行ファイル同一性。記録が無ければ None (判定しない)。"""
+    entries = ctx["discovery"].load_entries(ctx["store"])
+    cand_map = (profile or {}).get("candidates") or {}
+    conns = (profile or {}).get("connections") or {}
+
+    def check(candidate_id):
+        conn_id = (cand_map.get(candidate_id) or {}).get("connection")
+        adapter = (conns.get(conn_id) or {}).get("adapter")
+        entry = entries.get(adapter) if adapter else None
+        if not isinstance(entry, dict) or not entry.get("found"):
+            return None
+        if entry.get("state") in ("changed", "untrusted_location"):
+            return False
+        if ctx["discovery"].identity_matches(entry):
+            return True
+        _mark_changed(ctx, profile, adapter)
+        return False
+
+    return check
+
+
+def _invalidate_on_profile_change(ctx, old, new):
+    """adapter / billing / allow_metered の変更で許可と確認状態を失効。"""
+    if not old:
+        return
+    consent = ctx["consent"]
+    old_conns = old.get("connections") or {}
+    new_conns = new.get("connections") or {}
+    changed = []
+    for conn_id, conn in new_conns.items():
+        before = old_conns.get(conn_id) or {}
+        if before.get("adapter") != conn.get("adapter") or \
+                before.get("billing") != conn.get("billing"):
+            changed.append(conn_id)
+    if changed:
+        consent.invalidate_consent(
+            ctx["store"], kinds=("auth_check", "send"), targets=changed)
+        cand_map = new.get("candidates") or {}
+        stale = [cid for cid, cand in cand_map.items()
+                 if cand.get("connection") in changed]
+        if stale:
+            raw = ctx["store"].load_runtime() or {}
+            candidates = raw.get("candidates")
+            if isinstance(candidates, dict):
+                for cid in stale:
+                    candidates.pop(cid, None)
+                raw["candidates"] = candidates
+                ctx["store"].save_runtime(raw)
+    if bool(old.get("allow_metered")) != bool(new.get("allow_metered")):
+        consent.invalidate_consent(ctx["store"], kinds=("send",))
+
+
+def _grant_host_consent(ctx, specs):
+    """argv の許可を検証して記録する。不正なら ValueError。
+
+    local_probe は本人が選んだ系統だけ、auth_check / send は保存済み
+    プロファイルの接続だけを対象にできる (未選択探索の禁止)。
+    """
+    consent = ctx["consent"]
+    parsed = consent.parse_host_consent(specs)
+    if not parsed:
+        return []
+    saved = _load_profile(ctx["store"])
+    selected = set(ctx["discovery"].selected_families(
+        saved or _load_draft(ctx["store"]) or {}))
+    for kind, targets in parsed:
+        if kind == "local_probe":
+            unselected = [t for t in targets if t not in selected]
+            if unselected:
+                raise ValueError(
+                    f"選ばれていない系統は調べられない: {unselected}")
+        else:
+            conns = (saved or {}).get("connections") or {}
+            unknown = [t for t in targets if t not in conns]
+            if unknown:
+                raise ValueError(f"保存済みでない接続への許可は不可: {unknown}")
+    profile = saved or _load_draft(ctx["store"]) or {}
+    return [consent.grant_consent(ctx["store"], kind, targets, profile,
+                                  now=_now(ctx))
+            for kind, targets in parsed]
+
 # --------------------------------------------------------------------------
 # 各操作
 # --------------------------------------------------------------------------
@@ -329,6 +578,8 @@ def _op_show(ctx, payload):
                    roles=_roles_of(draft),
                    configured=False,
                    draft=_scrub(draft) if draft else None,
+                   choices=_choices(ctx, draft),
+                   detection=_detection_block(ctx, draft),
                    next_actions=[
                        "ask_user_which_ai_to_use",
                        "offer_muse_only_or_recommendation",
@@ -337,6 +588,8 @@ def _op_show(ctx, payload):
     return _ok("ok", revision=_revision_of(current),
                roles=_roles_of(current), configured=True,
                profile=_scrub(current),
+               choices=_choices(ctx, current),
+               detection=_detection_block(ctx, current),
                next_actions=["preview_or_recommend_to_change",
                              "prepare_selected_connections_only"])
 
@@ -376,13 +629,13 @@ def _op_recommend(ctx, payload):
                                    "offer_muse_only"])
     base = _validate(ctx["profile"], base, allow_incomplete=True)
     candidates = base.get("candidates") or {}
-    if not candidates:
+    if not candidates and not _muse_enabled(ctx, base):
         # サービス名だけの申告では架空のモデル名を補完しない。
         return _held("no_candidates", revision=_revision_of(current, base),
                      roles=_roles_of(base),
                      next_actions=[
                          "ask_user_for_model_name_or_connect_first",
-                         "offer_muse_only",
+                         "offer_enable_muse",
                          "keep_draft",
                      ])
     recommendation = _call(ctx["selection"].recommend, copy.deepcopy(base))
@@ -407,7 +660,7 @@ def _op_recommend(ctx, payload):
                          roles=_roles_of(base), recommendation=[],
                          next_actions=[
                              "confirm_billing_or_enable_a_candidate",
-                             "offer_muse_only", "keep_draft"])
+                             "offer_enable_muse", "keep_draft"])
     return _ok("recommendation", revision=_revision_of(current, base),
                roles=_roles_of(rec, base),
                recommendation=_scrub(rec),
@@ -486,6 +739,7 @@ def _op_apply(ctx, payload):
 
     data = _validate(ctx["profile"], data, allow_incomplete=False)
     saved = _save_profile(ctx, data, payload, current)
+    _invalidate_on_profile_change(ctx, current, saved)
     external = _external_targets(saved)
     return _ok("saved", revision=_revision_of(saved, data),
                roles=_roles_of(saved), profile=_scrub(saved),
@@ -544,14 +798,30 @@ def _op_prepare(ctx, payload):
             ],
             "executed": False,
         }
+    adapter = (connection or {}).get("adapter") \
+        if isinstance(connection, dict) else None
+    entry = ctx["discovery"].load_entries(ctx["store"]).get(adapter)
+    detection = (ctx["discovery"].sanitized_entry(entry)
+                 if isinstance(entry, dict) else
+                 {"adapter": adapter, "state": "not_probed",
+                  "reason_code": "not_probed"})
+    next_actions = ["ask_user_before_install_or_auth",
+                    "verify_after_preparation"]
+    if detection.get("state") == "not_found":
+        # 導入は本人が自分で行う。こちらは計画表示だけ。
+        next_actions = ["user_installs_themselves_if_they_want",
+                        "detect_again_after_install"]
+    elif detection.get("state") in ("unsupported", "untrusted_location"):
+        next_actions = ["choose_supported_connection_or_muse"]
     return _held("prepare_plan_only", revision=_revision_of(current),
                  roles=_roles_of(current), connection_id=connection_id,
-                 plan=_scrub(plan),
-                 next_actions=["ask_user_before_install_or_auth",
-                               "verify_after_preparation"])
+                 plan=_scrub(plan), detection=detection,
+                 next_actions=next_actions)
 
 
 def _make_registry(ctx):
+    if ctx.get("registry") is not None:
+        return ctx["registry"]
     registry_cls = getattr(ctx["adapters"], "AdapterRegistry", None)
     if registry_cls is None:
         return None
@@ -576,14 +846,43 @@ def _op_verify(ctx, payload):
                         revision=_revision_of(current),
                         roles=_roles_of(current),
                         next_actions=["choose_a_selected_connection"])
+    # 段階2: auth_check 許可がなければ何も起動しない。
+    grant = ctx["consent"].find_grant(
+        ctx["store"], current, "auth_check", connection_id, now=_now(ctx))
+    if grant is None:
+        return _held("auth_check_not_approved",
+                     revision=_revision_of(current),
+                     roles=_roles_of(current), connection_id=connection_id,
+                     state="unverified",
+                     next_actions=["ask_user_for_auth_check_consent",
+                                   "do_not_call_external_ai_yet"])
+    adapter = (connections[connection_id] or {}).get("adapter")
+    entry = ctx["discovery"].load_entries(ctx["store"]).get(adapter)
     registry = _make_registry(ctx)
+    reg_entry = registry.get(adapter) if registry is not None else None
+    if reg_entry is not None and getattr(reg_entry, "status_probe", None):
+        # 起動前に同一性を照合し直す。違えば changed で許可失効・起動0回。
+        if not isinstance(entry, dict) or not entry.get("found"):
+            return _held("not_probed", revision=_revision_of(current),
+                         roles=_roles_of(current),
+                         connection_id=connection_id, state="not_probed",
+                         next_actions=["detect_with_local_probe_consent"])
+        if not ctx["discovery"].identity_matches(entry):
+            _mark_changed(ctx, current, adapter)
+            return _held("binary_changed", revision=_revision_of(current),
+                         roles=_roles_of(current),
+                         connection_id=connection_id, state="changed",
+                         next_actions=["detect_again_with_consent",
+                                       "do_not_call_external_ai_yet"])
     verify = getattr(registry, "verify", None) if registry is not None else None
     state = "unverified"
     detail = None
     if callable(verify):
         try:
             outcome = _call(verify, connection_id,
-                            copy.deepcopy(current))
+                            copy.deepcopy(current),
+                            discovery_entry=entry if isinstance(entry, dict)
+                            else None)
             detail = _as_dict(outcome)
             if isinstance(detail, dict):
                 state = str(detail.get("state")
@@ -592,19 +891,29 @@ def _op_verify(ctx, payload):
                 state = detail
         except Exception:
             state = "unverified"
+    if isinstance(detail, dict) and isinstance(detail.get("runtime"), dict):
+        confirmed = {k: v for k, v in detail["runtime"].items()
+                     if v != "unverified"}
+        if confirmed:
+            _save_runtime(ctx, current, confirmed)
     if state == "ready":
         return _ok("ready", revision=_revision_of(current),
                    roles=_roles_of(current), connection_id=connection_id,
                    state=state, detail=_scrub(detail),
-                   next_actions=["run_stage_when_user_asks"])
+                   next_actions=["ask_user_for_send_consent_before_run"])
+    next_actions = ["prepare_selected_connection",
+                    "do_not_call_external_ai_yet"]
+    if state == "needs_auth":
+        # ログインは本人が自分で行う。こちらは表示だけ。
+        next_actions = ["user_authenticates_themselves",
+                        "verify_again_after_login"]
     return _held(state if state in ("unverified", "needs_install",
                                     "needs_auth", "unsupported",
-                                    "limited") else "unverified",
+                                    "limited", "not_probed", "changed")
+                 else "unverified",
                  revision=_revision_of(current), roles=_roles_of(current),
                  connection_id=connection_id, state=state,
-                 detail=_scrub(detail),
-                 next_actions=["prepare_selected_connection",
-                               "do_not_call_external_ai_yet"])
+                 detail=_scrub(detail), next_actions=next_actions)
 
 
 def _op_plan(ctx, payload):
@@ -614,47 +923,46 @@ def _op_plan(ctx, payload):
         return _held("unconfigured", revision=None,
                      next_actions=["ask_user_which_ai_to_use"])
     base = _validate(ctx["profile"], base, allow_incomplete=True)
-    # ready は入力の自己申告では受け取らない。確認済み情報が無いので空。
+    # ready は入力の自己申告では受け取らない。確認済み状態ファイルだけ。
+    runtime = _runtime_map(ctx, base)
+    ready = {cid for cid, st in runtime.items() if st == "ready"}
     plan = _call(ctx["profile"].execution_plan, copy.deepcopy(base),
-                 ready=set())
+                 ready=ready)
     plan_dict = _as_dict(plan)
-    text = json.dumps(plan_dict, ensure_ascii=False, default=str)
     external = _external_targets(base)
-    if not external and ("pending_host" in text
-                         or (isinstance(plan_dict, dict)
-                             and plan_dict.get("muse_roles"))):
-        return _held("pending_host", revision=_revision_of(current, base),
-                     roles=_roles_of(plan_dict, base),
-                     plan=_scrub(plan_dict),
-                     next_actions=["hand_stage_to_muse_host"])
-    if external or "unverified" in text or "held" in text:
-        return _held("unverified", revision=_revision_of(current, base),
-                     roles=_roles_of(plan_dict, base),
-                     plan=_scrub(plan_dict),
-                     unverified_targets=external,
-                     next_actions=["prepare_and_verify_selected_connections"])
-    return _ok("plan_ready", revision=_revision_of(current, base),
-               roles=_roles_of(plan_dict, base), plan=_scrub(plan_dict),
-               next_actions=["run_stage_when_user_asks"])
+    unavailable = plan_dict.get("unavailable") or []
+    roles = plan_dict.get("roles") or {}
+    complete = all((roles.get(r) or {}).get("target")
+                   for r in ("design", "implementation", "review"))
+    if complete and not unavailable:
+        # 全工程 Muse か、確認済みの外部担当なら計画は成立する。
+        # Muse担当の実行自体は run-stage で pending_host になる。
+        return _ok("plan_ready", revision=_revision_of(current, base),
+                   roles=_roles_of(plan_dict, base), plan=_scrub(plan_dict),
+                   next_actions=["run_stage_when_user_asks"])
+    reason = "unverified"
+    if unavailable:
+        first_reason = unavailable[0].get("reason")
+        if first_reason and first_reason != "not_ready":
+            reason = first_reason
+    return _held(reason, revision=_revision_of(current, base),
+                 roles=_roles_of(plan_dict, base), plan=_scrub(plan_dict),
+                 unverified_targets=[t for t in external if t not in ready],
+                 next_actions=["prepare_and_verify_selected_connections"])
 
 
 def _make_workflow(ctx, profile):
-    """実行器未登録のワークフロー。外部実行は有効化しない。"""
+    """ワークフロー。外部実行は send 許可と確認済み状態がそろうまで不可。"""
     workflow_cls = ctx["workflow"].StageWorkflow
-    try:
-        params = inspect.signature(workflow_cls).parameters
-    except (TypeError, ValueError):
-        params = {}
-    kwargs = {}
-    if "executors" in params:
-        kwargs["executors"] = {}
-    if "runtime" in params:
-        kwargs["runtime"] = {}  # 確認済み接続なし。入力のready申告は使わない
-    if "host" in params and params["host"].default is inspect.Parameter.empty:
-        kwargs["host"] = None
-    if "audit" in params and params["audit"].default is inspect.Parameter.empty:
-        kwargs["audit"] = []
-    return _call(workflow_cls, copy.deepcopy(profile), **kwargs)
+    return workflow_cls(
+        copy.deepcopy(profile),
+        executors=dict(ctx.get("executors") or {}),
+        runtime=_runtime_map(ctx, profile),
+        host=None, audit=[],
+        pending_store=ctx["store"],
+        send_approved=_send_approved_set(ctx, profile),
+        identity_check=_identity_check(ctx, profile),
+        now_fn=lambda: _now(ctx))
 
 
 def _workflow_outcome(ctx, outcome, current, *, fallback_reason):
@@ -676,10 +984,13 @@ def _workflow_outcome(ctx, outcome, current, *, fallback_reason):
                      result=_scrub(data),
                      next_actions=["reconcile_before_any_resend"])
     if "pending_host" in text or status == "pending_host":
+        # pending_host は待ちではなく、Muse が今その工程をやる合図。
         return _held("pending_host", revision=revision, roles=roles,
                      result=_scrub(data),
-                     next_actions=["muse_host_completes_stage",
-                                   "resume_with_host_result"])
+                     handoff=_scrub(data.get("handoff")),
+                     next_actions=data.get("next_actions") or [
+                         "muse_performs_stage_now",
+                         "resume_with_request_id_and_answer"])
     if status in ("invalid", "rejected", "error") and \
             reason in ("unknown_role", "invalid_override",
                        "candidate_not_allowed"):
@@ -751,11 +1062,11 @@ def _op_run_stage(ctx, payload):
             else "executor_unregistered")
         result.setdefault("job_id", job_id)
         result.setdefault("role", role)
-        # 実行器未登録・ホスト未接続の入口では成功はあり得ない。
-        if code == EXIT_OK:
-            reason = "pending_host" if target == muse_target \
-                else "executor_unregistered"
-            return _held(reason, revision=_revision_of(current),
+        # 実行器が注入されていない入口で外部成功はあり得ない (防御)。
+        if code == EXIT_OK and target != muse_target \
+                and not ctx.get("executors"):
+            return _held("executor_unregistered",
+                         revision=_revision_of(current),
                          roles=_roles_of(current), role=role,
                          target=target, job_id=job_id,
                          next_actions=["do_not_treat_as_completed"])
@@ -764,8 +1075,8 @@ def _op_run_stage(ctx, payload):
         return _held("pending_host", revision=_revision_of(current),
                      roles=_roles_of(current), role=role, target=target,
                      job_id=job_id,
-                     next_actions=["muse_host_completes_stage",
-                                   "resume_with_host_result"])
+                     next_actions=["muse_performs_stage_now",
+                                   "resume_with_request_id_and_answer"])
     return _held("executor_unregistered", revision=_revision_of(current),
                  roles=_roles_of(current), role=role, target=target,
                  job_id=job_id,
@@ -806,10 +1117,11 @@ def _op_resume(ctx, payload):
                      roles=_roles_of(current),
                      next_actions=["host_result_cannot_be_resumed_here"])
     role = payload.get("role") or payload.get("stage_id")
-    # 別プロセスでは保留レコードが残らないため、元の依頼 (role/prompt/job)
-    # が渡された場合は同じ依頼を再生成してから結果を受け取る。
-    # 実行器は未登録なので、この再生成で外部送信は起きない。
-    if role and payload.get("prompt") is not None:
+    # 保留記録が永続化されている場合は request_id と回答だけで再開できる。
+    # 記録が無い旧方式 (プロンプト再送) も互換のため受け付ける。
+    persisted = ((ctx["store"].load_pending() or {}).get("requests") or {})
+    if role and payload.get("prompt") is not None \
+            and str(request_id) not in persisted:
         recreated = _call(
             workflow.run_stage, role, str(payload["prompt"]),
             job_id=_job_id(payload), override=payload.get("override"),
@@ -831,7 +1143,7 @@ def _op_resume(ctx, payload):
         return _held("pending_host", revision=_revision_of(current),
                      roles=_roles_of(current),
                      job_id=payload.get("job_id"),
-                     next_actions=["provide_request_id_and_original_stage"])
+                     next_actions=["provide_request_id_and_answer"])
     outcome = _call(resume, str(request_id), answer,
                     job_id=payload.get("job_id"),
                     stage_id=payload.get("stage_id") or role,
@@ -896,12 +1208,78 @@ def _op_import(ctx, payload):
             saved = after
     else:
         saved = _save_profile(ctx, validated, payload, current)
+        ctx["store"].clear_local_state()
     return _ok("imported", revision=_revision_of(saved),
                roles=_roles_of(saved), diff=diff,
                profile=_scrub(saved),
                unverified_targets=_external_targets(saved),
                next_actions=["prepare_and_verify_selected_connections",
                              "metered_billing_stays_off"])
+
+
+def _op_detect(ctx, payload):
+    """段階1: local_probe 許可のある選んだ系統だけ存在確認する。"""
+    profile = _saved_or_draft(ctx)
+    if profile is None:
+        return _held("unconfigured", revision=None,
+                     choices=_choices(ctx, None),
+                     detection=_detection_block(ctx, None),
+                     next_actions=["ask_user_which_ai_to_use"])
+    selected = ctx["discovery"].selected_families(profile)
+    known_selected = [f for f in selected if f != "other"]
+    if not known_selected:
+        return _held("nothing_selected", revision=_revision_of(profile),
+                     roles=_roles_of(profile),
+                     detection=_detection_block(ctx, profile),
+                     next_actions=["ask_user_which_ai_to_use"])
+    consent = ctx["consent"]
+    grants = [g for g in consent.valid_grants(
+        ctx["store"], profile, now=_now(ctx), kind="local_probe")
+        if set(g.get("targets") or ()) & set(known_selected)]
+    if not grants:
+        # 許可なしでは which も stat もしない。ファイルも作らない。
+        return _held("probe_not_approved", revision=_revision_of(profile),
+                     roles=_roles_of(profile),
+                     detection=_detection_block(ctx, profile),
+                     next_actions=["ask_user_for_local_probe_consent"])
+    grant = grants[0]
+    registry = _make_registry(ctx)
+    registered = registry.ids() if registry is not None else []
+    saved = ctx["discovery"].detect_clis(
+        ctx["store"], profile,
+        consent_targets=grant.get("targets") or (),
+        consent_id=grant.get("id"), root=ctx["root"],
+        path_env=ctx.get("path_env"), registered_adapters=registered,
+        now=_now(ctx))
+    consent.consume_grant(ctx["store"], grant["id"])  # 1回限り
+    entries = {aid: ctx["discovery"].sanitized_entry(e)
+               for aid, e in saved["entries"].items()}
+    found = [e for e in entries.values() if e.get("found")]
+    return _ok("detected" if found else "not_found",
+               revision=_revision_of(profile), roles=_roles_of(profile),
+               detection={"state": "detected" if found else "not_found",
+                          "selected_families": selected,
+                          "entries": entries},
+               choices=_choices(ctx, profile),
+               next_actions=[
+                   "ask_user_whether_to_use_detected_cli",
+                   "ask_billing_and_model_name_do_not_guess",
+                   "apply_only_after_user_decides"])
+
+
+def _op_consent(ctx, payload):
+    """許可の照会・取り消し。付与は argv (--host-consent) 経由のみ。"""
+    profile = _saved_or_draft(ctx)
+    revoke = payload.get("revoke")
+    revoked = 0
+    if isinstance(revoke, list) and revoke:
+        revoked = ctx["consent"].revoke_consent(ctx["store"], revoke)
+    grants = ctx["consent"].valid_grants(
+        ctx["store"], profile or {}, now=_now(ctx))
+    return _ok("consent", revision=_revision_of(profile),
+               roles=_roles_of(profile), revoked=revoked,
+               grants=ctx["consent"].public_grants(grants),
+               next_actions=["grant_only_via_host_consent_argv"])
 
 
 _HANDLERS = {
@@ -916,11 +1294,21 @@ _HANDLERS = {
     "resume": _op_resume,
     "export": _op_export,
     "import": _op_import,
+    "detect": _op_detect,
+    "consent": _op_consent,
 }
 
 
-def run_operation(operation, payload, *, root=".", scope="default"):
-    """Python関数からも呼べる入口。(結果dict, 終了コード) を返す。"""
+def run_operation(operation, payload, *, root=".", scope="default",
+                  host_consent=None, registry=None, executors=None,
+                  runtime=None, now=None, path_env=None):
+    """Python関数からも呼べる入口。(結果dict, 終了コード) を返す。
+
+    ``host_consent`` はホストが本人の発言を受けて組み立てる argv 相当
+    (``kind:target,...`` のリスト)。stdin JSON の自己申告では許可は
+    生まれない。``registry`` / ``executors`` / ``runtime`` は実接続を
+    持つホスト環境からの注入用で、既定は未登録・未確認。
+    """
     if operation not in _HANDLERS:
         return _invalid("unknown_operation",
                         next_actions=["choose_a_known_operation"])
@@ -929,13 +1317,17 @@ def run_operation(operation, payload, *, root=".", scope="default"):
                         next_actions=["send_a_json_object"])
     payload = _strip_self_declared(copy.deepcopy(payload))
     try:
-        profile_mod, selection_mod, adapters_mod, workflow_mod = \
-            _load_modules()
+        (profile_mod, selection_mod, adapters_mod, workflow_mod,
+         consent_mod, discovery_mod) = _load_modules()
     except _Unavailable:
         return _result("error", "implementation_unavailable", EXIT_INTERNAL,
                        next_actions=["check_model_selection_installation"])
     ctx = {"profile": profile_mod, "selection": selection_mod,
-           "adapters": adapters_mod, "workflow": workflow_mod}
+           "adapters": adapters_mod, "workflow": workflow_mod,
+           "consent": consent_mod, "discovery": discovery_mod,
+           "root": root, "scope": scope, "registry": registry,
+           "executors": executors, "runtime": runtime, "now": now,
+           "path_env": path_env}
     try:
         ctx["store"] = _store(profile_mod, root, scope)
     except Exception as exc:
@@ -945,6 +1337,14 @@ def run_operation(operation, payload, *, root=".", scope="default"):
         return _result("error", "internal_error", EXIT_INTERNAL,
                        next_actions=["check_model_selection_installation"])
     try:
+        if host_consent:
+            try:
+                _grant_host_consent(ctx, host_consent)
+            except ValueError:
+                return _invalid(
+                    "invalid_host_consent",
+                    next_actions=["grant_only_selected_families_or_"
+                                  "saved_connections"])
         return _HANDLERS[operation](ctx, payload)
     except Exception as exc:
         conflict = getattr(profile_mod, "RevisionConflict", None)
@@ -994,6 +1394,11 @@ def main(argv=None) -> int:
                         help="作業ルート（private/ai/<scope>/ の親）")
     parser.add_argument("--scope", default="default",
                         help="ユーザー識別子（信頼できるホストが決める）")
+    parser.add_argument(
+        "--host-consent", action="append", default=[],
+        metavar="KIND:TARGETS",
+        help="本人の明示許可 (local_probe:<系統> / auth_check:<接続> / "
+             "send:<接続>)。ホストが本人の発言を受けて付ける")
     args = parser.parse_args(argv)
 
     raw = sys.stdin.read() if not sys.stdin.isatty() else ""
@@ -1013,7 +1418,8 @@ def main(argv=None) -> int:
         print(json.dumps(result, ensure_ascii=False))
         return code
     result, code = run_operation(args.operation, payload,
-                                 root=args.root, scope=args.scope)
+                                 root=args.root, scope=args.scope,
+                                 host_consent=args.host_consent)
     result = {"operation": args.operation, "scope": args.scope, **result}
     print(json.dumps(result, ensure_ascii=False))
     return code

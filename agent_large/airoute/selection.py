@@ -9,8 +9,8 @@ from __future__ import annotations
 import copy
 
 from .profile import (ALL_ROLES, CORE_ROLES, EFFORTS, EXTRA_ROLES,
-                      MUSE_TARGET, PREFERENCES, ProfileError, same_model,
-                      validate_profile)
+                      MUSE_TARGET, PREFERENCES, ProfileError, muse_enabled,
+                      same_model, validate_profile)
 
 __all__ = ["recommend", "validate_recommendation", "apply_recommendation",
            "DEFAULT_EFFORTS"]
@@ -52,18 +52,28 @@ def _eligible_candidates(profile: dict) -> list:
 
 def _ordered_candidates(profile: dict, role: str, preference: str,
                         eligible: list) -> list:
-    if preference != "custom":
-        return list(eligible)
-    order = profile.get("custom_order")
-    if isinstance(order, dict):
-        wanted = order.get(role) or []
-    elif isinstance(order, list):
-        wanted = order
-    else:
-        wanted = []
-    ordered = [c for c in wanted if c == MUSE_TARGET or c in eligible]
-    ordered += [c for c in eligible if c not in ordered]
-    return ordered
+    """推奨候補の並び。Muse は有効なときだけ一級候補として入る。
+
+    custom は custom_order どおり (無効な Muse は書いてあっても除く)、
+    economy は Muse が先頭、その他は外部候補の後ろ。
+    """
+    muse = [MUSE_TARGET] if muse_enabled(profile) else []
+    if preference == "custom":
+        order = profile.get("custom_order")
+        if isinstance(order, dict):
+            wanted = order.get(role) or []
+        elif isinstance(order, list):
+            wanted = order
+        else:
+            wanted = []
+        ordered = [c for c in wanted
+                   if (c == MUSE_TARGET and muse) or c in eligible]
+        ordered += [c for c in eligible if c not in ordered]
+        ordered += [c for c in muse if c not in ordered]
+        return ordered
+    if preference == "economy":
+        return muse + list(eligible)
+    return list(eligible) + muse
 
 
 def _is_manual_fixed(profile: dict, role: str) -> bool:
@@ -95,18 +105,8 @@ def recommend(profile_or_draft, *, preference=None) -> list:
     if not targets:
         return []
 
-    if profile.get("muse_only"):
-        return [{
-            "role": role,
-            "candidate_id": MUSE_TARGET,
-            "effort": DEFAULT_EFFORTS[role],
-            "reason": "Museだけを使う指定のため、Muse担当を仮提案",
-            "evidence": ["muse_only"],
-            "provisional": True,
-        } for role in targets]
-
     eligible = _eligible_candidates(profile)
-    if not eligible:
+    if not eligible and not muse_enabled(profile):
         return []
 
     # 実装担当 (固定・既存・推奨) をレビューの同一性判定に使う
@@ -128,8 +128,7 @@ def recommend(profile_or_draft, *, preference=None) -> list:
                   else "性能差は未確認のため候補順に基づく仮提案")
         if role == "review" and impl_target:
             distinct = [c for c in ordered
-                        if c == MUSE_TARGET
-                        or same_model(profile, impl_target, c) is False]
+                        if same_model(profile, impl_target, c) is False]
             if distinct:
                 if distinct[0] != chosen:
                     evidence.append("distinct_from_implementation")
@@ -146,10 +145,17 @@ def recommend(profile_or_draft, *, preference=None) -> list:
             else:
                 evidence.append("model_identity_unknown")
                 reason = ("実装との同一性が未確認のため候補順に基づく仮提案")
+        if chosen == MUSE_TARGET:
+            # Muse の思考量は指定なし (null)。ホストの思考量は
+            # この仕組みから操作できず、目安として渡すだけ。
+            evidence = evidence + ["muse_host"]
+            if not eligible:
+                reason = "外部候補がないため、Muse担当を仮提案"
         recs.append({
             "role": role,
             "candidate_id": chosen,
-            "effort": DEFAULT_EFFORTS[role],
+            "effort": None if chosen == MUSE_TARGET
+                      else DEFAULT_EFFORTS[role],
             "reason": reason,
             "evidence": evidence,
             "provisional": True,
@@ -193,6 +199,9 @@ def validate_recommendation(profile, recs) -> list:
         if _is_manual_fixed(prof, role):
             raise ProfileError(f"{where}: 手動固定の工程は変更できない {role!r}")
         candidate_id = rec.get("candidate_id", rec.get("target"))
+        if candidate_id == MUSE_TARGET and not muse_enabled(prof):
+            raise ProfileError(
+                f"{where}.candidate_id: Muse が有効化されていない")
         if candidate_id != MUSE_TARGET and candidate_id not in prof["candidates"]:
             raise ProfileError(f"{where}.candidate_id: 候補外 {candidate_id!r}")
         if candidate_id != MUSE_TARGET and candidate_id not in eligible:
@@ -229,8 +238,7 @@ def validate_recommendation(profile, recs) -> list:
         if not isinstance(provisional, bool):
             raise ProfileError(f"{where}.provisional: 真偽値であること")
         if role == "review" and prof.get("require_distinct_reviewer") \
-                and impl_target and candidate_id != MUSE_TARGET \
-                and impl_target != MUSE_TARGET:
+                and impl_target and candidate_id:
             same = same_model(prof, impl_target, candidate_id)
             if same is True:
                 raise ProfileError(

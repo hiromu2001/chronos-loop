@@ -10,6 +10,14 @@ held / failed なら後続を呼ばない。代替 (fallback) の判断はここ
   ``ready`` でない候補 (未掲載 = unverified 含む) を実行しない。
 - ``@muse`` 担当・``on_unavailable="muse"`` 代替はホスト連携を仮定せず
   ``held`` / ``pending_host`` の依頼を返し、``resume_host_result`` で再開する。
+  これは「待ち」ではなく、ホスト (Muse) が今その工程を自分でやる合図。
+  保留記録は ``pending_store`` に永続化でき (プロンプト本文は保存しない)、
+  別プロセスから request_id と回答だけで再開できる。期限は24時間。
+- 外部送信は ``send`` 許可 (接続ID集合) がないと実行器を呼ばない。
+  代替 (fallback) 経由でも許可のない外部へは送らない。ただし
+  ``on_unavailable="muse"`` の工程だけは、課金・送信未許可の
+  ``blocked`` からも Muse へ回す (外部送信も課金もしないため)。
+  ``unknown_result`` はどこにも回さない。
 - 監査 (audit) には本文・回答を入れず、工程・版・希望先・実行先・理由だけ残す。
 """
 from __future__ import annotations
@@ -17,6 +25,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import time
 from typing import Any, Callable
 
 from .adapters import (DefinitiveUnavailable, ExecutorResult,
@@ -43,16 +52,30 @@ _NO_FALLBACK_STATUSES = ("unknown_result", "pending_host")
 class StageWorkflow:
     """profile の工程割り当てに従って1工程ずつ実行・保留・再開する。"""
 
+    PENDING_TTL_SECONDS = 24 * 60 * 60
+
     def __init__(self, profile: dict, *,
                  executors: dict[str, Callable] | None = None,
                  runtime: dict[str, Any] | None = None,
                  host: Any = None,
-                 audit: list | None = None):
+                 audit: list | None = None,
+                 pending_store: Any = None,
+                 send_approved=None,
+                 identity_check: Callable | None = None,
+                 now_fn: Callable | None = None):
         self.profile = profile if isinstance(profile, dict) else {}
         self.executors: dict[str, Callable] = dict(executors or {})
         self.runtime = runtime  # None = 状態ゲートなし / dict = ready のみ実行
         self.host = host
         self.audit: list = audit if audit is not None else []
+        # 保留記録の永続化先 (ProfileStore か dict)。None ならメモリのみ。
+        self.pending_store = pending_store
+        # send 許可のある接続ID (候補IDでも可) の集合、または判定関数。
+        # 既定は空 = 外部へ送らない (fail closed)。
+        self.send_approved = send_approved
+        # 実行ファイル同一性の照合。False なら binary_changed。
+        self.identity_check = identity_check
+        self._now_fn = now_fn or time.time
         self._pending: dict[str, dict] = {}       # request_id -> 依頼レコード
         self._implementation_actual: dict[str, str] = {}  # job_id -> candidate
         self._implementation_actual_default: str | None = None
@@ -195,7 +218,8 @@ class StageWorkflow:
                 desired_target: str | None, actual_target: str | None,
                 job_id: str, stage_id: str, answer: str = "",
                 request: dict | None = None, attempts: list | None = None,
-                on_unavailable: str = "") -> dict:
+                on_unavailable: str = "",
+                handoff: dict | None = None) -> dict:
         result = {
             "status": status, "reason_code": reason_code, "role": role,
             "desired_target": desired_target, "actual_target": actual_target,
@@ -204,6 +228,11 @@ class StageWorkflow:
             "attempts": list(attempts or []),
             "on_unavailable": on_unavailable,
         }
+        if handoff is not None:
+            result["handoff"] = handoff
+            result["next_actions"] = [
+                "muse_performs_stage_now",
+                "resume_with_request_id_and_answer"]
         # 監査には本文・回答を残さない (設計 §6)。
         self.audit.append({
             "role": role, "revision": self.revision,
@@ -214,34 +243,93 @@ class StageWorkflow:
         })
         return result
 
+    # --- 保留記録の永続化 --------------------------------------------------
+    def _pending_load(self) -> dict:
+        store = self.pending_store
+        if store is None:
+            return {}
+        if isinstance(store, dict):
+            requests = store.get("requests")
+            return dict(requests) if isinstance(requests, dict) else {}
+        data = store.load_pending() or {}
+        requests = data.get("requests")
+        return dict(requests) if isinstance(requests, dict) else {}
+
+    def _pending_save_record(self, record: dict) -> None:
+        store = self.pending_store
+        if store is None:
+            return
+        # プロンプト本文は保存しない (ダイジェストだけ)。
+        persisted = {k: v for k, v in record.items() if k != "prompt"}
+        requests = self._pending_load()
+        requests[record["request_id"]] = persisted
+        if isinstance(store, dict):
+            store["requests"] = requests
+        else:
+            store.save_pending({"requests": requests})
+
     def _pending_host(self, *, role: str, prompt: str, job_id: str,
                       stage_id: str, input_digest: str, diff_id: str,
                       desired_target: str | None, attempts: list,
-                      on_unavailable: str) -> dict:
+                      on_unavailable: str, effort: Any = None) -> dict:
         request_id = "req-" + hashlib.sha256(json.dumps(
             [job_id, stage_id, self.revision, input_digest, role,
              desired_target, MUSE_TARGET],
             ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:32]
+        now = float(self._now_fn())
         record = self._pending.get(request_id)
         if record is None:
-            record = {
-                "request_id": request_id, "job_id": job_id,
-                "stage_id": stage_id, "role": role,
-                "revision": self.revision, "input_digest": input_digest,
-                "diff_id": diff_id, "desired_target": desired_target,
-                "target": MUSE_TARGET, "prompt": prompt,
-                "state": "pending",
-            }
+            persisted = self._pending_load().get(request_id)
+            if isinstance(persisted, dict) and \
+                    persisted.get("state") == "pending" and \
+                    float(persisted.get("expires_at") or 0) >= now:
+                record = {**persisted, "prompt": prompt}
+            else:
+                record = {
+                    "request_id": request_id, "job_id": job_id,
+                    "stage_id": stage_id, "role": role,
+                    "revision": self.revision,
+                    "input_digest": input_digest,
+                    "prompt_digest": hashlib.sha256(
+                        prompt.encode("utf-8")).hexdigest(),
+                    "diff_id": diff_id, "desired_target": desired_target,
+                    "target": MUSE_TARGET, "prompt": prompt,
+                    "effort": effort, "state": "pending",
+                    "created_at": now,
+                    "expires_at": now + self.PENDING_TTL_SECONDS,
+                }
+                self._pending_save_record(record)
             self._pending[request_id] = record
-        request = {k: record[k] for k in
+        request = {k: record.get(k) for k in
                    ("request_id", "job_id", "stage_id", "role", "revision",
                     "input_digest", "diff_id", "desired_target", "target",
                     "prompt")}
+        handoff = {
+            "kind": "host", "request_id": request_id, "role": role,
+            "effort": record.get("effort"), "effort_is_advisory": True,
+            "prompt_digest": record.get("prompt_digest"),
+            "expires_at": record.get("expires_at"),
+            "complete_with": "resume",
+        }
         return self._result(
             status="held", reason_code="pending_host", role=role,
             desired_target=desired_target, actual_target=None,
             job_id=job_id, stage_id=stage_id, request=request,
-            attempts=attempts, on_unavailable=on_unavailable)
+            attempts=attempts, on_unavailable=on_unavailable,
+            handoff=handoff)
+
+    def _send_approved(self, candidate_id: str) -> bool:
+        approved = self.send_approved
+        if approved is None:
+            return False
+        conn_id = self._candidate_connection(candidate_id)
+        if callable(approved):
+            try:
+                return bool(approved(conn_id or candidate_id))
+            except Exception:
+                return False
+        approved_set = {str(a) for a in approved}
+        return candidate_id in approved_set or conn_id in approved_set
 
     # --- 1候補の実行 -------------------------------------------------------
     def _spec_dict(self, *, role: str, candidate_id: str, effort: Any,
@@ -289,6 +377,17 @@ class StageWorkflow:
             if status in _NO_FALLBACK_STATUSES:
                 return "unknown", status
             return "unavailable", status
+        if not self._send_approved(candidate_id):
+            # send 許可なし。代替経由でもほかの外部AIへは送らない。
+            return "blocked", "send_not_approved"
+        if self.identity_check is not None:
+            try:
+                identical = self.identity_check(candidate_id)
+            except Exception:
+                identical = False
+            if identical is False:
+                # まだ送っていないので代替してよい
+                return "unavailable", "binary_changed"
         executor = self.executors.get(candidate_id)
         if executor is None:
             return "unavailable", "executor_missing"
@@ -378,7 +477,7 @@ class StageWorkflow:
                 role=role, prompt=prompt, job_id=job_id, stage_id=stage_id,
                 input_digest=input_digest, diff_id=diff_id,
                 desired_target=desired, attempts=attempts,
-                on_unavailable=on_unavailable)
+                on_unavailable=on_unavailable, effort=cfg.get("effort"))
 
         if desired not in self._candidates():
             return self._result(
@@ -412,7 +511,19 @@ class StageWorkflow:
                 stage_id=stage_id, attempts=attempts,
                 on_unavailable=on_unavailable)
         if kind == "blocked":
-            # 料金不明・未許可課金では自動代替しない (設計 §5)。
+            # 料金不明・未許可課金・送信未許可では外部へ自動代替しない。
+            # on_unavailable="muse" の工程だけ Muse へ回す
+            # (外部送信も課金もしないため)。
+            if on_unavailable == "muse":
+                block = self._distinct_block(role, MUSE_TARGET, job_id)
+                if not block:
+                    return self._pending_host(
+                        role=role, prompt=prompt, job_id=job_id,
+                        stage_id=stage_id, input_digest=input_digest,
+                        diff_id=diff_id, desired_target=desired,
+                        attempts=attempts, on_unavailable=on_unavailable,
+                        effort=cfg.get("effort"))
+                payload = block
             return self._result(
                 status="held", reason_code=payload, role=role,
                 desired_target=desired, actual_target=None, job_id=job_id,
@@ -439,7 +550,7 @@ class StageWorkflow:
                 role=role, prompt=prompt, job_id=job_id, stage_id=stage_id,
                 input_digest=input_digest, diff_id=diff_id,
                 desired_target=desired, attempts=attempts,
-                on_unavailable=on_unavailable)
+                on_unavailable=on_unavailable, effort=cfg.get("effort"))
 
         # fallback: alternatives の順に各1回まで
         last_reason = reason_code
@@ -462,7 +573,8 @@ class StageWorkflow:
                     role=role, prompt=prompt, job_id=job_id,
                     stage_id=stage_id, input_digest=input_digest,
                     diff_id=diff_id, desired_target=desired,
-                    attempts=attempts, on_unavailable=on_unavailable)
+                    attempts=attempts, on_unavailable=on_unavailable,
+                    effort=alt_effort)
             if alt_target not in self._candidates():
                 last_reason = "unknown_candidate"
                 continue
@@ -516,6 +628,11 @@ class StageWorkflow:
                            input_digest: str | None = None) -> dict:
         record = self._pending.get(str(request_id))
         if record is None:
+            persisted = self._pending_load().get(str(request_id))
+            if isinstance(persisted, dict):
+                record = dict(persisted)
+                self._pending[str(request_id)] = record
+        if record is None:
             return self._result(
                 status="held", reason_code="unknown_request", role="",
                 desired_target=None, actual_target=None,
@@ -532,12 +649,23 @@ class StageWorkflow:
                 status="held", reason_code="request_mismatch", role=role,
                 desired_target=record["desired_target"], actual_target=None,
                 job_id=rec_job, stage_id=rec_stage)
-        if record["state"] != "pending":
+        if record["state"] == "completed":
             return self._result(
                 status="held", reason_code="duplicate_result", role=role,
                 desired_target=record["desired_target"],
                 actual_target=MUSE_TARGET, job_id=rec_job, stage_id=rec_stage)
+        expires_at = record.get("expires_at")
+        if record["state"] != "pending" or (
+                expires_at is not None
+                and float(self._now_fn()) > float(expires_at)):
+            record["state"] = "expired"
+            self._pending_save_record(record)
+            return self._result(
+                status="held", reason_code="request_expired", role=role,
+                desired_target=record["desired_target"], actual_target=None,
+                job_id=rec_job, stage_id=rec_stage)
         record["state"] = "completed"
+        self._pending_save_record(record)
         if role == "implementation":
             self.set_implementation_actual(MUSE_TARGET, job_id=rec_job)
         return self._result(

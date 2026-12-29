@@ -81,10 +81,15 @@ class FakeExecutors:
         return [spec["candidate_id"] for spec, _ in self.calls]
 
 
+# 外部送信には send 許可が要る (段階制許可)。既存試験は許可済み前提。
+SEND_APPROVED = {"one", "two", "three"}
+
+
 def workflow(profile, fake, runtime=None, audit=None):
     return StageWorkflow(profile, executors=fake.mapping("a", "b"),
                          runtime=READY if runtime is None else runtime,
-                         host=None, audit=audit if audit is not None else [])
+                         host=None, audit=audit if audit is not None else [],
+                         send_approved=SEND_APPROVED)
 
 
 class PipelineTest(unittest.TestCase):
@@ -256,7 +261,7 @@ class GateTest(unittest.TestCase):
         wf = StageWorkflow(profile, executors=fake.mapping("a", "b", "c"),
                            runtime={"a": "ready", "b": "ready",
                                     "c": "ready"},
-                           host=None, audit=[])
+                           host=None, audit=[], send_approved=SEND_APPROVED)
         result = wf.run_stage("implementation", "x", job_id="job-1")
         self.assertEqual((result["status"], result["reason_code"]),
                          ("held", "billing_unknown"))
@@ -342,7 +347,7 @@ class DistinctReviewerTest(unittest.TestCase):
         wf = StageWorkflow(self._profile_with_alias(False),
                            executors=fake.mapping("a", "b", "b_alias"),
                            runtime={**READY, "b_alias": "ready"},
-                           host=None, audit=[])
+                           host=None, audit=[], send_approved=SEND_APPROVED)
         wf.run_stage("implementation", "設計案", job_id="job-1")
         result = wf.run_stage("review", "差分", job_id="job-1",
                               diff_id="diff-1")
@@ -354,7 +359,7 @@ class DistinctReviewerTest(unittest.TestCase):
         wf = StageWorkflow(self._profile_with_alias(True),
                            executors=fake.mapping("a", "b", "b_alias"),
                            runtime={**READY, "b_alias": "ready"},
-                           host=None, audit=[])
+                           host=None, audit=[], send_approved=SEND_APPROVED)
         wf.run_stage("implementation", "設計案", job_id="job-1")
         result = wf.run_stage("review", "差分", job_id="job-1",
                               diff_id="diff-1")
@@ -388,7 +393,7 @@ class DistinctReviewerTest(unittest.TestCase):
         wf = StageWorkflow(profile,
                            executors=fake.mapping("a", "b", "a_elsewhere"),
                            runtime={**READY, "a_elsewhere": "ready"},
-                           host=None, audit=[])
+                           host=None, audit=[], send_approved=SEND_APPROVED)
         wf.set_implementation_actual("a_elsewhere", job_id="job-1")
         result = wf.run_stage("review", "差分", job_id="job-1",
                               diff_id="diff-1")

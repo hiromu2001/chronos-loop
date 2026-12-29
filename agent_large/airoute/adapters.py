@@ -21,6 +21,15 @@ from typing import Any, Callable
 RUNTIME_STATUSES = (
     "unverified", "needs_install", "needs_auth", "unsupported",
     "ready", "limited", "pending_host", "unknown_result",
+    # 既存CLI検出の状態 (discovery.py)。検出だけでは実行可能にならない
+    "not_probed", "detected", "not_found", "untrusted_location", "changed",
+)
+
+# 許可・検出まわりの理由コード
+REASON_CODES = (
+    "not_selected", "probe_not_approved", "auth_check_not_approved",
+    "send_not_approved", "binary_changed", "request_expired",
+    "nothing_selected",
 )
 
 
@@ -82,6 +91,11 @@ class AdapterEntry:
     supported_efforts: tuple[str, ...] | None = None  # None = 未申告 (判定しない)
     install_plan: Any = None
     verify_fn: Callable | None = None
+    family: str | None = None                 # chatgpt / claude / google / other
+    executables: tuple[str, ...] = ()         # 既知の実行ファイル名 (検出用)
+    # 読み取り専用の状態確認。記録済み realpath を受け取り状態を返す。
+    # ログイン・インストール・更新はここでも行わない。
+    status_probe: Callable | None = None
 
 
 # --- profile dict の読み取り (profile.py と疎結合にするための最小ヘルパー) ---
@@ -184,13 +198,18 @@ class AdapterRegistry:
     # --- 登録・参照 -------------------------------------------------------
     def register(self, adapter_id: str, executor: Callable | None = None, *,
                  supported_efforts=None, install_plan: Any = None,
-                 verify_fn: Callable | None = None) -> AdapterEntry:
+                 verify_fn: Callable | None = None,
+                 family: str | None = None, executables=(),
+                 status_probe: Callable | None = None) -> AdapterEntry:
         efforts = None
         if supported_efforts is not None:
             efforts = tuple(str(e) for e in supported_efforts)
         entry = AdapterEntry(adapter_id=str(adapter_id), executor=executor,
                              supported_efforts=efforts,
-                             install_plan=install_plan, verify_fn=verify_fn)
+                             install_plan=install_plan, verify_fn=verify_fn,
+                             family=family,
+                             executables=tuple(str(e) for e in executables),
+                             status_probe=status_probe)
         self._entries[entry.adapter_id] = entry
         return entry
 
@@ -267,7 +286,8 @@ class AdapterRegistry:
 
     # --- 照合 (verify_fn 注入時のみ呼ぶ) ----------------------------------
     def verify(self, connection_id: str, profile: Any,
-               runtime_store: Any = None) -> dict:
+               runtime_store: Any = None, *,
+               discovery_entry: dict | None = None) -> dict:
         """接続・モデル・思考量の照合結果を runtime dict にして返す。
 
         未登録アダプター / verify_fn 未注入では何も呼ばず ``unverified``。
@@ -282,7 +302,27 @@ class AdapterRegistry:
         entry = self.get(adapter_id) if adapter_id else None
 
         status, reason_code, extra = "unverified", "unverified", {}
-        if entry is not None and entry.verify_fn is not None:
+        if entry is not None and entry.status_probe is not None:
+            # 状態確認は記録済みの realpath でだけ起動する (PATH は引き直さない)。
+            # 同一性照合と auth_check 許可の確認は呼び出し側 (入口) の責務。
+            realpath = (discovery_entry or {}).get("realpath")
+            if not realpath:
+                status, reason_code = "not_probed", "not_probed"
+            else:
+                try:
+                    raw = _call_with_arity(entry.status_probe, realpath,
+                                           connection_id, profile)
+                except DefinitiveUnavailable as exc:
+                    status = exc.reason_code if exc.reason_code in RUNTIME_STATUSES \
+                        else "unverified"
+                    reason_code = exc.reason_code
+                except UnknownResultError:
+                    status, reason_code = "unknown_result", "unknown_result"
+                except Exception:
+                    status, reason_code = "unverified", "verify_failed"
+                else:
+                    status, reason_code, extra = _normalize_verify_result(raw)
+        elif entry is not None and entry.verify_fn is not None:
             requested = _requested_efforts(profile, candidate_ids)
             if entry.supported_efforts is not None and any(
                     e not in entry.supported_efforts for e in requested):
@@ -393,5 +433,6 @@ def _normalize_executor_result(raw: Any) -> ExecutorResult:
 __all__ = [
     "AdapterEntry", "AdapterRegistry", "DefinitiveUnavailable",
     "ExecutorResult", "LimitedUnavailable", "RUNTIME_STATUSES",
-    "RateLimitUnavailable", "RateLimited", "UnknownResultError",
+    "REASON_CODES", "RateLimitUnavailable", "RateLimited",
+    "UnknownResultError",
 ]

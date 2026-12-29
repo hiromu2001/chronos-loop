@@ -451,7 +451,11 @@ def _require_initialized(root: Path) -> None:
 # ------------------------------------------------------------------ doctor
 
 def doctor(root: str | Path, probe: bool = True) -> tuple[dict, int]:
-    """読取専用の事前確認。依存・設定・利用可能な機能と理由を返す。"""
+    """読取専用の事前確認。依存・設定・利用可能な機能と理由を返す。
+
+    外部AIのCLI検出はしない (which も stat もしない)。既存CLIの確認は
+    本人が系統を選び、local_probe 許可を出した後の detect だけが行う。
+    """
     root = Path(root)
     p = _paths(root)
     try:
@@ -521,6 +525,10 @@ def doctor(root: str | Path, probe: bool = True) -> tuple[dict, int]:
         },
         "external_send": False,
         "production_activation": False,
+        "cli_discovery": {
+            "state": "not_run_by_doctor",
+            "reason": "既存CLIの検出は本人の系統選択と local_probe "
+                      "許可の後に detect で行います"},
     }
     return result, exit_code
 
@@ -575,6 +583,10 @@ def init_root(root: str | Path, example: str | None = None) -> tuple[dict, int]:
                 "private/inbox/ に実験結果JSONを置いて run --once を実行",
         "external_send": False,
         "production_activation": False,
+        "cli_discovery": {
+            "state": "not_run_by_doctor",
+            "reason": "既存CLIの検出は本人の系統選択と local_probe "
+                      "許可の後に detect で行います"},
     }
     return result, 0
 

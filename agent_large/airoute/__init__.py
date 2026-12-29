@@ -4,8 +4,13 @@
 未登録アダプター・未確認接続では外部実行せず保留するのが既定。
 """
 from .adapters import (AdapterEntry, AdapterRegistry, DefinitiveUnavailable,
-                       ExecutorResult, RateLimited, RUNTIME_STATUSES,
-                       UnknownResultError)
+                       ExecutorResult, RateLimited, REASON_CODES,
+                       RUNTIME_STATUSES, UnknownResultError)
+from .consent import (CONSENT_KINDS, FAMILIES, grant_consent,
+                      invalidate_consent, parse_host_consent,
+                      revoke_consent, valid_grants)
+from .discovery import (KNOWN_CLIS, KnownCli, detect_clis,
+                        selected_families)
 from .config import (ConfigError, ModelSpec, RoutingPolicy, TaskRoute,
                      default_policy, default_policy_dict, load_policy,
                      policy_from_dict, policy_to_dict, verify_model_ids)
@@ -14,7 +19,8 @@ from .dialogue import (DialogueEngine, DialogueHeld, DialogueResult,
                        extract_summary)
 from .profile import (ALL_ROLES, CORE_ROLES, EXTRA_ROLES, MUSE_TARGET,
                       ProfileError, ProfileStore, RevisionConflict,
-                      execution_plan, same_model, to_routing_policy_dict,
+                      execution_plan, muse_enabled, same_model,
+                      to_routing_policy_dict,
                       validate_profile)
 from .resources import (AllocationDecision, ExpiryPlan, Resource, ResourcePool,
                         parse_time)
@@ -27,7 +33,8 @@ from .workflow import StageWorkflow
 
 __all__ = [
     "ALL_ROLES", "CORE_ROLES", "EXTRA_ROLES", "MUSE_TARGET",
-    "RUNTIME_STATUSES",
+    "RUNTIME_STATUSES", "REASON_CODES", "CONSENT_KINDS", "FAMILIES",
+    "KNOWN_CLIS", "KnownCli",
     "AdapterEntry", "AdapterRegistry", "AllocationDecision", "Attempt",
     "BacklogEntry", "ConfigError", "DefinitiveUnavailable",
     "DialogueEngine", "DialogueHeld", "DialogueResult", "ExecutorError",
@@ -38,7 +45,9 @@ __all__ = [
     "TaskRoute", "TranscriptRecord", "TranscriptStore",
     "UnknownResultError", "Utterance",
     "apply_recommendation", "default_policy", "default_policy_dict",
-    "execution_plan", "extract_summary", "load_policy", "parse_time",
+    "detect_clis", "execution_plan", "extract_summary", "grant_consent",
+    "invalidate_consent", "load_policy", "muse_enabled", "parse_host_consent",
+    "parse_time", "revoke_consent", "selected_families", "valid_grants",
     "policy_from_dict", "policy_to_dict", "recommend", "same_model",
     "to_routing_policy_dict", "validate_profile",
     "validate_recommendation", "verify_model_ids",
