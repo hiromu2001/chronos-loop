@@ -199,6 +199,7 @@ def _validate_goals(raw: Any) -> list[dict]:
         if not isinstance(steps, list) or not steps:
             raise LocalLoopError(f"goal {goal_id} に steps がありません", 2)
         step_ids: list[str] = []
+        comparison_ids: set[str] = set()
         for step in steps:
             if not isinstance(step, Mapping):
                 raise LocalLoopError(f"goal {goal_id} の step は辞書であること", 2)
@@ -224,7 +225,13 @@ def _validate_goals(raw: Any) -> list[dict]:
                 raise LocalLoopError(
                     f"step {goal_id}:{step_id} の depends_on は先行stepだけを"
                     "指すこと", 2)
+            if handler == "user_review" and (not deps or any(
+                    d not in comparison_ids for d in deps)):
+                raise LocalLoopError(
+                    f"step {goal_id}:{step_id}: user_review depends_on must name "
+                    "one or more preceding experiment_compare steps", 2)
             if handler == "experiment_compare":
+                comparison_ids.add(step_id)
                 if not isinstance(step.get("input_ref"), str) \
                         or not step["input_ref"]:
                     raise LocalLoopError(
@@ -699,7 +706,7 @@ def status(root: str | Path) -> tuple[dict, int]:
     goals = _load_goals(root)
     snap = _ledger_snapshot(root)
     disabled = _load_disabled(root)
-    plans = _plans(root, goals)
+    plans = _plans(root, goals, tasks=snap["tasks"])
     inspected = _inspect_runtime_state(root, plans, snap)
     tasks = snap["tasks"]
     by_state: dict[str, int] = {}
@@ -874,13 +881,17 @@ def _digest12(parts: list[str]) -> str:
     return hashlib.sha256("\n".join(sorted(parts)).encode("utf-8")).hexdigest()[:12]
 
 
-def _plans(root: Path, goals: list[dict]) -> list[dict]:
+def _plans(root: Path, goals: list[dict], *,
+           tasks: list[dict] | None = None) -> list[dict]:
     """2段階計画作成: まず各工程のタスクIDを確定し、次に依存と確認依頼を解決する。
 
     確認依頼（user_review）は親ごとではなく「工程ごとに1件」（C2）。
     各 plan の ``reviews`` に、その plan を親に持つ確認工程の spec を入れる。
     spec は全親（fan-in）の plan を持ち、同じ辞書を全親が共有する。
     """
+    if tasks is None:
+        tasks = _ledger_snapshot(root)["tasks"]
+    by_id = {t["task_id"]: t for t in tasks}
     plans: list[dict] = []
     for goal in goals:
         domain = canonical_domain_id(str(goal["domain"]))
@@ -913,12 +924,9 @@ def _plans(root: Path, goals: list[dict]) -> list[dict]:
             if step["handler"] != "user_review":
                 continue
             parents: list[dict] = []
-            for dep in step.get("depends_on", []):
-                parent = goal_plans_by_step.get(dep)
-                if parent is not None and parent not in parents:
-                    parents.append(parent)
-            if not parents:
-                continue
+            # _validate_goals guarantees every review names comparison parents.
+            for dep in dict.fromkeys(step["depends_on"]):
+                parents.append(goal_plans_by_step[dep])
             parent_ids = [p["task_id"] for p in parents]
             review_id = (
                 f"{goal['goal_id']}:{step['step_id']}:"
@@ -928,8 +936,10 @@ def _plans(root: Path, goals: list[dict]) -> list[dict]:
                     "goal_id": goal["goal_id"], "step_id": step["step_id"],
                     "question": _review_question(step),
                     "parents": parents, "parent_task_ids": parent_ids,
-                    "review_id": review_id}
-            review_by_step[step["step_id"]] = (step, review_id)
+                    "review_id": _resolve_review_id(review_id, by_id, goal["goal_id"],
+                                                   step["step_id"], _review_question(step),
+                                                   parent_ids)}
+            review_by_step[step["step_id"]] = (step, spec["review_id"])
             for parent in parents:
                 parent["reviews"].append(spec)
                 parent["review_steps"].append(step)
@@ -941,8 +951,7 @@ def _plans(root: Path, goals: list[dict]) -> list[dict]:
                 elif dep in review_by_step:
                     resolved_deps.append(review_by_step[dep][1])
                 else:
-                    resolved_deps.append(
-                        f"{goal['goal_id']}:{dep}:{plan['input_version'][:12]}")
+                    raise LocalLoopError(f"Cannot resolve dependency: {dep}", 2)
             plan["dep_task_ids"] = resolved_deps
             if plan["reviews"]:
                 first = plan["reviews"][0]
@@ -1425,6 +1434,24 @@ def _is_step_review(task: Mapping) -> bool:
         and bool(payload.get("goal_id")) and bool(payload.get("step_id"))
 
 
+def _resolve_review_id(base: str, by_id: Mapping, goal_id: str,
+                       step_id: str, question: str, parents: list[str]) -> str:
+    """Resolve once per plan, preserving legacy base IDs for unchanged requests."""
+    qhash = hashlib.sha256(question.encode("utf-8")).hexdigest()[:8]
+    parent_variant = f"{base}:{qhash}:{_digest12(parents)[:8]}"
+    for candidate in (base, f"{base}:{qhash}", parent_variant):
+        row = by_id.get(candidate)
+        if row is None:
+            return candidate
+        payload = row["payload"]
+        if (_is_step_review(row) and payload.get("goal_id") == goal_id
+                and payload.get("step_id") == step_id
+                and payload.get("question") == question
+                and sorted(row.get("depends_on") or []) == sorted(parents)):
+            return candidate
+    raise LocalLoopError(f"確認依頼IDの対応を確認できません: {base}", 3)
+
+
 def _request_matches(task: Mapping, spec: Mapping) -> bool:
     """依頼が、現在の確認工程（質問と親集合）と同一内容か。"""
     return (task["payload"].get("question") == spec["question"]
@@ -1512,17 +1539,14 @@ def _ensure_single_review(ledger: Ledger, spec: dict,
     parents = spec["parents"]
     parent_ids = list(spec["parent_task_ids"])
     qhash = hashlib.sha256(question.encode("utf-8")).hexdigest()[:8]
-    phash = _digest12(parent_ids)[:8]
-    base_review_id = spec["review_id"]
-    # 質問・親集合のどちらかが変わった場合は、回答済み・保留中にかかわらず
-    # 旧回答を流用せず別の依頼にする。同一内容なら同じ依頼（重複発行しない）。
-    review_id, existing = base_review_id, None
-    for candidate in (base_review_id, f"{base_review_id}:{qhash}",
-                      f"{base_review_id}:{qhash}:{phash}"):
-        found = ledger.find_task(candidate)
-        if found is None or _request_matches(found, spec):
-            review_id, existing = candidate, found
-            break
+    review_id = spec["review_id"]  # Same ID as every dependent in this plan.
+    existing = ledger.find_task(review_id)
+    if existing is not None and not (
+            _is_step_review(existing)
+            and existing["payload"].get("goal_id") == goal["goal_id"]
+            and existing["payload"].get("step_id") == step_id
+            and _request_matches(existing, spec)):
+        raise LocalLoopError(f"確認依頼IDの対応が変わりました: {review_id}", 3)
 
     if existing is None:
         parent_rows = [{"step_id": p["step"]["step_id"],
@@ -1563,6 +1587,7 @@ def _ensure_single_review(ledger: Ledger, spec: dict,
     for task in ledger.list_tasks():
         payload = task["payload"]
         if task["task_id"] != review_id \
+                and _is_step_review(task) \
                 and payload.get("goal_id") == goal["goal_id"] \
                 and payload.get("step_id") == step_id \
                 and task["state"] == "blocked-user-fact":
@@ -1916,9 +1941,9 @@ def _write_if_changed(path: Path, data: bytes) -> bool:
 
 def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict,
                       *, plans: list[dict] | None = None) -> list[str]:
-    if plans is None:
-        plans = _plans(root, _load_goals(root))
     snap = _ledger_snapshot(root)
+    if plans is None:
+        plans = _plans(root, _load_goals(root), tasks=snap["tasks"])
     inspected = _inspect_runtime_state(root, plans, snap)
     tasks = snap["tasks"]
     by_id = inspected["by_id"]
@@ -1932,12 +1957,30 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict,
     first_effective = _resolve_effective(
         plans, by_id, reconcile_reasons, legacy_ids)
     classified = _classify_requests(tasks, plans, first_effective)
-    non_current_ids = {t["task_id"] for kind in
-                       ("suspended", "superseded") for t, _ in classified[kind]}
     request_counts, non_current_requests = _request_summary(classified)
-    items = [TaskItem(t["task_id"], t["domain"] or "dev", t["title"],
-                      "held" if t["task_id"] in non_current_ids else t["state"])
-             for t in tasks]
+    live_review_ids = {r["review_id"] for r in _review_specs(plans).values()
+                       if not _parents_not_current(r, first_effective)}
+    comparison_ids = {p["task_id"] for p in plans}
+
+    def is_live(t: dict) -> bool:
+        # Unresolved effects and in-flight work must never be hidden as history.
+        tid = t["task_id"]
+        if tid in reconcile_reasons or t["state"] == "running":
+            return True
+        if _is_step_review(t):
+            return tid in live_review_ids
+        payload = t["payload"]
+        version = payload.get("input_version")
+        if (payload.get("handler") == "experiment_compare"
+                and payload.get("origin") in (None, "goals_step")
+                and isinstance(version, str) and version
+                and tid == f"{payload.get('goal_id')}:{payload.get('step_id')}:{version[:12]}"):
+            return tid in comparison_ids
+        return True  # Independent/manual tasks do not belong to the goals graph.
+
+    live_tasks = [t for t in tasks if is_live(t)]
+    items = [TaskItem(t["task_id"], t["domain"] or "dev", t["title"], t["state"])
+             for t in live_tasks]
     approvals = [
         ApprovalCard(
             approval_id=f"task:{t['task_id']}",
@@ -2030,7 +2073,7 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict,
     dashboard["non_current_requests"] = non_current_requests
 
     waiting = [t for t, _ in classified["current"]]
-    failed = [t for t in tasks if t["state"] == "failed"]
+    failed = [t for t in live_tasks if t["state"] == "failed"]
 
     def digest(kind: str) -> str:
         lines = [f"# {'朝報' if kind == 'morning' else '夜報'}", ""]
@@ -2134,9 +2177,9 @@ def run_once(root: str | Path, dry_run: bool = False,
     cfg = _load_config(root)
     goals = _load_goals(root)
     disabled = _load_disabled(root)
-    plans = _plans(root, goals)
     if dry_run:
         snap = _ledger_snapshot(root)
+        plans = _plans(root, goals, tasks=snap["tasks"])
         inspected = _inspect_runtime_state(root, plans, snap)
         by_id = inspected["by_id"]
         reconcile_reasons = inspected["reconcile_reasons"]
@@ -2198,9 +2241,9 @@ def run_once(root: str | Path, dry_run: bool = False,
         cfg = _load_config(root)
         goals = _load_goals(root)
         disabled = _load_disabled(root)
-        plans = _plans(root, goals)
-        plans_by_task_id = {p["task_id"]: p for p in plans}
         snap = _ledger_snapshot(root)
+        plans = _plans(root, goals, tasks=snap["tasks"])
+        plans_by_task_id = {p["task_id"]: p for p in plans}
         reconcile_reasons = dict(
             _inspect_runtime_state(root, plans, snap)["reconcile_reasons"])
         ledger = Ledger(str(_paths(root)["ledger"]))

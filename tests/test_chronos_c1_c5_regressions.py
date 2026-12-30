@@ -88,6 +88,34 @@ class Base(unittest.TestCase):
         return [t for t in self.ledger().list_tasks()
                 if t["payload"].get("handler") == "user_review"]
 
+    def answer(self, review_id, input_version):
+        from agent_large.airoute.execgate import mark_local
+        from agent_large.kernel import TwoPhaseRunner
+        ledger = self.ledger()
+        ledger.transition(review_id, "ready")
+        ledger.transition(review_id, "running")
+        ev = self.root / "private/artifacts/answer.txt"
+        ev.parent.mkdir(parents=True, exist_ok=True)
+        ev.write_text("answered", encoding="utf-8")
+        sha = hashlib.sha256(b"answered").hexdigest()
+        pin = {"run_id": f"{review_id}@r1", "input_version": input_version,
+               "spec_hash": "review-spec",
+               "required": [{"path": str(ev), "kind": "text", "min_size": 1}]}
+        lease = ledger.acquire_lease(review_id, "test-worker", 600)
+        runner = TwoPhaseRunner(ledger)
+        fn = mark_local(lambda: {"ok": True})
+        runner.register_local_builtin("run", fn)
+        runner.run(review_id, input_version, fn, lease=lease,
+                   spec_hash="review-spec", local_only=True, pin=pin)
+        ledger.transition(
+            review_id, "done", lease=lease,
+            evidence=[{"path": str(ev), "kind": "text", "verified": True,
+                       "sha256": sha, "size": 8, "task_id": review_id,
+                       "run_id": pin["run_id"], "attempt_no": 1,
+                       "input_version": input_version,
+                       "spec_hash": "review-spec"}])
+        ledger.release_lease(lease)
+
     def break_first_input(self):
         d = _load(self.data)
         self._saved_folds = copy.deepcopy(d["folds"])
@@ -480,34 +508,6 @@ class C5RetiredRequestTest(Base):
         steps.append(dict(self._review, **changes))
         _save(self.goals, j)
 
-    def answer(self, review_id, input_version):
-        from agent_large.airoute.execgate import mark_local
-        from agent_large.kernel import TwoPhaseRunner
-        ledger = self.ledger()
-        ledger.transition(review_id, "ready")
-        ledger.transition(review_id, "running")
-        ev = self.root / "private/artifacts/answer.txt"
-        ev.parent.mkdir(parents=True, exist_ok=True)
-        ev.write_text("answered", encoding="utf-8")
-        sha = hashlib.sha256(b"answered").hexdigest()
-        pin = {"run_id": f"{review_id}@r1", "input_version": input_version,
-               "spec_hash": "review-spec",
-               "required": [{"path": str(ev), "kind": "text", "min_size": 1}]}
-        lease = ledger.acquire_lease(review_id, "test-worker", 600)
-        runner = TwoPhaseRunner(ledger)
-        fn = mark_local(lambda: {"ok": True})
-        runner.register_local_builtin("run", fn)
-        runner.run(review_id, input_version, fn, lease=lease,
-                   spec_hash="review-spec", local_only=True, pin=pin)
-        ledger.transition(
-            review_id, "done", lease=lease,
-            evidence=[{"path": str(ev), "kind": "text", "verified": True,
-                       "sha256": sha, "size": 8, "task_id": review_id,
-                       "run_id": pin["run_id"], "attempt_no": 1,
-                       "input_version": input_version,
-                       "spec_hash": "review-spec"}])
-        ledger.release_lease(lease)
-
     def test_removed_step_is_not_current_but_history_stays(self):
         first, _ = self.go()
         review_id = first["outcomes"][0]["review_task_id"]
@@ -643,6 +643,88 @@ class C5RetiredRequestTest(Base):
         self.assertEqual((code, result["waiting_for_user"]), (0, 0))
         st, _ = loop.status(self.root)
         self.assertEqual(st["review_requests"]["retired_unanswered"], 1)
+
+
+class CurrentGraphTest(Base):
+    def test_consumer_waits_for_replacement_even_when_old_review_was_answered(self):
+        config, steps = self.steps()
+        compare, review = steps
+        steps.append(dict(compare, step_id="final", depends_on=[review["step_id"]]))
+        _save(self.goals, config)
+        first = self.go()[0]["outcomes"]
+        self.assertEqual(first[1]["outcome"], "waiting_dependency")
+        old_id = first[0]["review_task_id"]
+        self.answer(old_id, first[0]["input_version"])
+        review["question"] = "Check the changed hypothesis?"
+        _save(self.goals, config)
+        waiting = self.go()[0]["outcomes"]
+        new_id = waiting[0]["review_task_id"]
+        self.assertNotEqual(old_id, new_id)
+        self.assertEqual(waiting[1]["outcome"], "waiting_dependency")
+        self.assertIsNone(self.ledger().find_task(waiting[1]["task_id"]))
+        self.answer(new_id, waiting[0]["input_version"])
+        done = self.go()[0]["outcomes"]
+        self.assertTrue(done[1]["executed"])
+        self.assertEqual(self.ledger().get_task(done[1]["task_id"])["depends_on"], [new_id])
+        self.assertEqual(self.go()[0]["executed"], 0)
+        # Even the completed child ceases to be a current result on a third edit.
+        review["question"] = "Check another hypothesis?"
+        _save(self.goals, config)
+        self.assertEqual(self.go()[0]["outcomes"][1]["outcome"], "waiting_dependency")
+        self.assertEqual(len(self.dashboard()["overview"]["night_results"]), 1)
+
+    def test_unsupported_review_graphs_rejected_without_partial_work(self):
+        config, steps = self.steps()
+        compare, review = steps
+        for deps in ([], [review["step_id"]], [compare["step_id"], review["step_id"]]):
+            with self.subTest(deps=deps):
+                steps[:] = [compare, review, dict(review, step_id="last", depends_on=deps)]
+                _save(self.goals, config)
+                before = loop._ledger_snapshot(self.root)
+                for op in (lambda: self.go(dry_run=True), self.go, lambda: loop.status(self.root)):
+                    with self.assertRaises(loop.LocalLoopError) as error:
+                        op()
+                    self.assertEqual(error.exception.exit_code, 2)
+                    self.assertIn("last", str(error.exception))
+                after = loop._ledger_snapshot(self.root)
+                for key in ("tasks", "effects", "revision", "run_pins"):
+                    self.assertEqual(before[key], after[key])
+
+    def test_retired_only_queue_is_idle_without_removing_history(self):
+        first = self.go()[0]["outcomes"]
+        review_id = first[0]["review_task_id"]
+        config, steps = self.steps()
+        steps.pop()
+        _save(self.goals, config)
+        self.assertEqual(self.go()[0]["waiting_for_user"], 0)
+        dash = self.dashboard()
+        self.assertNotIn(dash["overview"]["status"], ("blocked", "waiting_for_user"))
+        self.assertEqual(dash["review_requests"]["retired_unanswered"], 1)
+        self.assertEqual(self.ledger().get_task(review_id)["state"], "blocked-user-fact")
+
+    def test_repaired_input_hides_only_the_historical_failure(self):
+        config, steps = self.steps()
+        steps.pop()
+        _save(self.goals, config)
+        self.break_first_input()
+        result, code = self.go()
+        self.assertEqual(code, 2)
+        self.assertEqual(self.dashboard()["overview"]["status"], "blocked")
+        failed_id = result["outcomes"][0]["task_id"]
+        self.restore_first_input()
+        self.assertEqual(self.go()[1], 0)
+        self.assertNotEqual(self.dashboard()["overview"]["status"], "blocked")
+        self.assertNotIn("失敗・入力不備:", self.morning.read_text())
+        self.assertEqual(self.ledger().get_task(failed_id)["state"], "failed")
+        # Similar metadata on an independent task must not hide its live failure.
+        ledger = self.ledger()
+        ledger.create_task("manual", "manual failure", "research", state="ready",
+                           payload=ledger.get_task(failed_id)["payload"])
+        ledger.transition("manual", "running")
+        ledger.transition("manual", "failed")
+        self.go()
+        self.assertEqual(self.dashboard()["overview"]["status"], "blocked")
+        self.assertIn("manual failure", self.morning.read_text())
 
 
 EXAMPLE_REVIEW = {
