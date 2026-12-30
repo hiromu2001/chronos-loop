@@ -153,6 +153,23 @@ class LegacyDoneDependencyTest(unittest.TestCase):
             led = Ledger(db)
             led.create_task("up", "上流")
             led.create_task("down", "下流", depends_on=["up"], state="scheduled")
+            # 仕様変更 (Astra第6回追随 C-4): 完了済み・旧未検証のタスクへの pin 登録は
+            # Runner 経由でも拒否するため、旧完了の再検証に使う pin・操作は旧完了
+            # より前に実行開始時に束縛しておく (完了前の実行 -> 旧完了 の順)。
+            from agent_large.kernel import TwoPhaseRunner
+            from agent_large.kernel.builtins import register_local_recorder
+            from agent_large.kernel.runner import compute_input_version
+            runner = TwoPhaseRunner(led)
+            effect = register_local_recorder(runner, [])
+            iv = compute_input_version("iv")
+            out = runner.run("up", "iv", effect, local_only=True, spec_hash="sh",
+                             pin={"run_id": "r", "input_version": iv,
+                                  "spec_hash": "sh",
+                                  "required": [{"path": "a.txt", "kind": "file"}]})
+            self.assertEqual(out["status"], "confirmed")
+            with led._write_txn() as txn:
+                led._append_event(txn, "KRN-01", "task_transition", "up",
+                                  payload={"from": "running", "to": "done"})
             conn = sqlite3.connect(db)
             conn.execute("UPDATE tasks SET state='done' WHERE task_id='up'")
             conn.execute(
@@ -170,19 +187,6 @@ class LegacyDoneDependencyTest(unittest.TestCase):
             # 再検証 (固定した仕様での証拠確認) に合格すると旗が外れ解放される
             body = b"abc"
             (Path(tmp) / "a.txt").write_bytes(body)
-            # 安全側更新 (Astra第6回前監査 P0-5): pin は実行開始時に操作へ束縛され、
-            # その操作が confirmed のときだけ再検証できる (後付け pin は拒否)。
-            from agent_large.kernel import TwoPhaseRunner
-            from agent_large.kernel.builtins import register_local_recorder
-            from agent_large.kernel.runner import compute_input_version
-            runner = TwoPhaseRunner(led)
-            effect = register_local_recorder(runner, [])
-            iv = compute_input_version("iv")
-            out = runner.run("up", "iv", effect, local_only=True, spec_hash="sh",
-                             pin={"run_id": "r", "input_version": iv,
-                                  "spec_hash": "sh",
-                                  "required": [{"path": "a.txt", "kind": "file"}]})
-            self.assertEqual(out["status"], "confirmed")
             # 安全側更新 (Astra第5回 C-4): 旧版完了の再検証は、対象・実行・試行を
             # 明示する専用手続き (reverify_legacy_done) だけが旗を外す。
             led.reverify_legacy_done("up", [{

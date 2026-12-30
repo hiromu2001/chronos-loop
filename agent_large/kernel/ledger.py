@@ -832,7 +832,8 @@ class Ledger:
         """元台帳の識別・先頭・内容を1つの読取スナップショットで取る。"""
         origin = None
         try:
-            origin = sqlite3.connect(f"file:{origin_db_path}?mode=ro",
+            origin = sqlite3.connect(Path(str(origin_db_path)).resolve().as_uri()
+                                      + "?mode=ro",
                                      uri=True, isolation_level=None)
             origin.row_factory = sqlite3.Row
             origin.execute("BEGIN")
@@ -919,7 +920,17 @@ class Ledger:
         - evidence_root と主要テーブル全体のダイジェストを双方向照合する。
           タスク・pin・証拠・イベントの改変は不一致になる。
         - 照合成功時は新しい ledger_id を発行し、元台帳と同一IDのまま
-          並行実行できる状態を残さない。"""
+          並行実行できる状態を残さない。
+
+        公開版では、この照合による実行再開をコード上で保留する (Astra第6回追随
+        C-5)。復元物は未照合・照会専用のままで、元台帳の退役も復元先の解除も
+        書かない (元の台帳と復元先が同時に使える状態を作らない)。解除できるのは
+        試験専用の経路 (``safety.exthold.lift_for_tests``) だけ。"""
+        from agent_large.safety import exthold
+        if exthold.restore_reconcile_held():
+            return {"reconciled": False,
+                    "differences": [exthold.RESTORE_HOLD_REASON],
+                    "origin_root": None}
         if self.db_path != ":memory:":
             origin_path = Path(origin_db_path).resolve()
             my_path = Path(self.db_path).resolve()
@@ -1530,13 +1541,10 @@ class Ledger:
                 "証拠仕様 (pin) が実行した操作に束縛されていない "
                 "(後付けの pin では再検証できない)")
         with self._read_conn() as conn:
-            bound = conn.execute(
-                "SELECT status, task_id, input_version FROM effects "
-                "WHERE effect_key=?", (pin["effect_key"],)).fetchone()
-        if bound is None or bound["task_id"] != task_id \
-                or bound["status"] != "confirmed":
-            raise EvidenceRequired(
-                "証拠仕様 (pin) が束縛した操作が確定 (confirmed) していない")
+            problem = self._legacy_binding_problem(
+                conn, task_id, pin, attempt_no, input_version, spec_hash)
+        if problem:
+            raise EvidenceRequired(problem)
         items = evidence if isinstance(evidence, list) else None
         if not items:
             raise EvidenceRequired("再検証には証拠が必要")
@@ -1559,6 +1567,21 @@ class Ledger:
             if row is None or row["state"] != "done" \
                     or int(row["revision"]) != int(current["revision"]):
                 raise InvalidTransition("再検証中にタスクが変わったため保留する")
+            # 解除する書込みの中で、pin・操作・完了の対応をもう一度確認する
+            # (検証の間に束縛や操作が変わっていたら、旗を外さない)。
+            latest_pin = conn.execute(
+                "SELECT * FROM run_pins WHERE task_id=? AND run_id=? "
+                "AND attempt_no=?", (task_id, run_id, attempt_no)).fetchone()
+            problem = (
+                "再検証中に証拠仕様 (pin) が変わったため保留する"
+                if latest_pin is None
+                or (latest_pin["effect_key"] or "") != pin["effect_key"]
+                or latest_pin["id"] != pin["id"]
+                else self._legacy_binding_problem(
+                    conn, task_id, self._pin_dict(latest_pin), attempt_no,
+                    input_version, spec_hash))
+            if problem:
+                raise EvidenceRequired(problem)
             ev = self._append_event(
                 conn, component, "task_evidence_reverified", task_id,
                 epoch=lease.epoch if lease else 0,
@@ -1584,6 +1607,68 @@ class Ledger:
                 "DELETE FROM legacy_task_flags WHERE task_id=? "
                 "AND flag='legacy_unverified'", (task_id,))
         return self.get_task(task_id)
+
+    @staticmethod
+    def _legacy_binding_problem(conn, task_id, pin, attempt_no, input_version,
+                                spec_hash) -> str:
+        """旧完了の再検証で、pin・操作・完了の対応を証明できない理由 (空なら証明済み)。
+
+        通常の完了 (transition) と同じく、pin が束縛した操作自身の confirmed で、
+        試行番号・入力版・仕様ハッシュが一致することを要求する。さらに、pin の固定
+        と操作の確定が、旧完了 (done への遷移) より前の記録であることをイベント鎖で
+        確認する。完了後に作った操作・pin では旗を外さない (Astra第6回追随 C-4 /
+        OPUS6-C6)。証明できなければ未検証のまま保持する。"""
+        key = pin.get("effect_key") or ""
+        if not key:
+            return "証拠仕様 (pin) が実行した操作に束縛されていない"
+        bound = conn.execute(
+            "SELECT status, task_id, attempts, input_version, spec_hash "
+            "FROM effects WHERE effect_key=?", (key,)).fetchone()
+        if bound is None or bound["task_id"] != task_id \
+                or bound["status"] != "confirmed":
+            return "証拠仕様 (pin) が束縛した操作が確定 (confirmed) していない"
+        if int(bound["attempts"]) != int(pin["attempt_no"]) \
+                or int(pin["attempt_no"]) != int(attempt_no) \
+                or bound["input_version"] != pin["input_version"] \
+                or bound["input_version"] != input_version \
+                or bound["spec_hash"] != pin["spec_hash"] \
+                or bound["spec_hash"] != spec_hash:
+            return ("束縛された操作の試行番号・入力版・仕様ハッシュが"
+                    "証拠仕様 (pin) と一致しない")
+        done_seq = None
+        pin_seq = None
+        confirm_seq = None
+        for row in conn.execute(
+                "SELECT seq, type, payload FROM events WHERE task_id=? "
+                "ORDER BY seq", (task_id,)):
+            try:
+                body = json.loads(row["payload"])
+            except ValueError:
+                continue
+            if not isinstance(body, dict):
+                continue
+            kind = row["type"]
+            if kind == "task_transition" and body.get("to") == "done":
+                if done_seq is None:
+                    done_seq = int(row["seq"])
+            elif kind == "run_pinned" and body.get("effect_key") == key \
+                    and body.get("attempt_no") == int(pin["attempt_no"]):
+                if pin_seq is None:
+                    pin_seq = int(row["seq"])
+            elif kind in ("effect_confirmed", "effect_reconciled") \
+                    and body.get("effect_key") == key \
+                    and body.get("attempt_no", int(pin["attempt_no"])) \
+                    == int(pin["attempt_no"]) \
+                    and body.get("status", "confirmed") == "confirmed":
+                confirm_seq = int(row["seq"])
+        if done_seq is None:
+            return ("旧完了の完了記録 (イベント) が無く、操作・pin が完了より"
+                    "前のものか証明できない")
+        if pin_seq is None or pin_seq > done_seq:
+            return "証拠仕様 (pin) の固定が旧完了より前の記録として確認できない"
+        if confirm_seq is None or confirm_seq > done_seq:
+            return "束縛された操作の確定が旧完了より前の記録として確認できない"
+        return ""
 
     def _normalize_pin(self, run_id, attempt_no, input_version, spec_hash,
                        required):
@@ -1667,9 +1752,27 @@ class Ledger:
 
     def _pin_in_txn(self, conn, task_id, run_id, attempt_no, input_version,
                     spec_hash, norm, body, effect_key: str = "") -> dict:
+        # 完了済み・旧版未検証のタスクには、新規固定も既存 pin への操作の後付け
+        # 束縛も行わない。Runner 経由の呼出しも pin_run と同じ検査をここで受ける
+        # (Astra第6回追随 C-4 / OPUS6-C6)。完了前に束縛済みの同じ操作の
+        # 冪等な再呼出しだけは変更0で通す。
+        task_row = conn.execute(
+            "SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        post_done = task_row is not None and (
+            task_row["state"] == "done"
+            or task_id in self._legacy_unverified_ids(conn))
         row = conn.execute(
             "SELECT * FROM run_pins WHERE task_id=? AND run_id=? "
             "AND attempt_no=?", (task_id, run_id, attempt_no)).fetchone()
+        if post_done:
+            same_bound = row is not None and effect_key \
+                and (row["effect_key"] or "") == effect_key \
+                and (row["input_version"], row["spec_hash"], row["required"]) \
+                == (input_version, spec_hash, body)
+            if not same_bound:
+                raise InvalidTransition(
+                    "完了済み・旧版未検証のタスクへ証拠仕様 (pin) の新規固定・"
+                    "操作の後付け束縛はできない")
         if row is not None:
             if (row["input_version"], row["spec_hash"], row["required"]) \
                     != (input_version, spec_hash, body):

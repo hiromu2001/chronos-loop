@@ -23,9 +23,13 @@ import sys
 # 公開版では常に保留。定数であり、設定・環境・入力では変えない。
 EXTERNAL_EXECUTION_HELD = True
 FORMAL_SHADOW_MEASUREMENT_HELD = True
+# 復元物の元台帳との照合による実行再開 (reconcile_restore) も、公開版では常に保留
+# (Astra第6回追随 C-5)。復元物は未照合・照会専用のまま、元台帳も退役させない。
+RESTORE_RECONCILE_HELD = True
 
 HOLD_REASON = "external_execution_held"
 SHADOW_HOLD_REASON = "formal_shadow_measurement_held"
+RESTORE_HOLD_REASON = "restore_reconcile_held"
 
 # 試験専用の解除状態 (lift_for_tests / restore_hold だけが書く)
 _TEST_LIFT = False
@@ -180,6 +184,11 @@ def shadow_measurement_held() -> bool:
     return bool(FORMAL_SHADOW_MEASUREMENT_HELD) and not _TEST_LIFT
 
 
+def restore_reconcile_held() -> bool:
+    """復元照合による実行再開が保留中か。公開入口では常に True。"""
+    return bool(RESTORE_RECONCILE_HELD) and not _TEST_LIFT
+
+
 def test_path_enabled() -> bool:
     """試験専用の経路が有効か (工程順の省略など、隔離試験専用の機能の許可)。"""
     return bool(_TEST_LIFT)
@@ -191,7 +200,9 @@ def hold_reason() -> str:
 
 __all__ = ["EXTERNAL_EXECUTION_HELD", "FORMAL_SHADOW_MEASUREMENT_HELD",
            "HOLD_REASON", "SHADOW_HOLD_REASON", "external_held",
-           "shadow_measurement_held", "hold_reason", "test_path_enabled", "lift_for_tests",
+           "shadow_measurement_held", "hold_reason",
+           "RESTORE_RECONCILE_HELD", "RESTORE_HOLD_REASON",
+           "restore_reconcile_held", "test_path_enabled", "lift_for_tests",
            "restore_hold", "enforced_for_tests", "frame_in_package",
            "frame_in_tests", "frame_is_genuine_module_code",
            "code_file_is_module_file",

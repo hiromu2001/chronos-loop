@@ -17,6 +17,7 @@ import json
 import os
 import sqlite3
 import time
+import uuid
 from pathlib import Path
 from typing import Iterable, Mapping
 
@@ -503,23 +504,75 @@ def restore_to_separate_path(backup_path: str | Path, dest_path: str | Path,
     if current_db and Path(current_db).is_file():
         _require_registered_current(Path(current_db))
     dest.parent.mkdir(parents=True, exist_ok=True)
+    # 復元物は、最終名とは別の作業名 (同じディレクトリ・排他作成) の上で作り、
+    # 未照合印を確定してから最終名へ出す。印の前に最終名で利用できる状態を
+    # 作らない (Astra第6回追随 C-5)。作成の競合・既存ファイルは上書きしない。
+    work = dest.with_name(f".{dest.name}.restoring-{uuid.uuid4().hex}")
     try:
-        # 復元先は新規作成だけ (リンクを辿らない)。作成の競合も上書きしない。
-        fd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        fd = os.open(str(work), os.O_CREAT | os.O_EXCL | os.O_WRONLY
                      | getattr(os, "O_NOFOLLOW", 0), 0o600)
         os.close(fd)
     except FileExistsError:
+        raise MigrationError(f"復元の作業ファイルが既に存在します: {work}")
+    try:
+        result = _restore_into_work(backup, dest, work, current_db)
+        _publish_restored(work, dest)
+    except BaseException:
+        _remove_sqlite_files(work)
+        raise
+    # 公開名へ出した後は作業名のファイル (WAL等の残り) だけを片付ける
+    _remove_sqlite_files(work)
+    result["unresolved_in_backup"] = unresolved_effects(dest)
+    result["unresolved_in_current"] = (unresolved_effects(current_db)
+                                       if current_db else [])
+    return result
+
+
+def _remove_sqlite_files(path: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            os.unlink(str(path) + suffix)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+
+def _publish_restored(work: Path, dest: Path) -> None:
+    """未照合印を確定済みの復元物を、上書きなしで最終名へ出す。"""
+    try:
+        os.link(str(work), str(dest))  # 既存があれば FileExistsError (上書きしない)
+    except FileExistsError:
         raise MigrationError(f"復元先が既に存在します（上書きしません）: {dest}")
+    except OSError:
+        # ハードリンクを使えない場所だけ、存在確認つきの rename に退く
+        if os.path.lexists(dest):
+            raise MigrationError(
+                f"復元先が既に存在します（上書きしません）: {dest}")
+        os.rename(str(work), str(dest))
+
+
+def _restore_into_work(backup: Path, dest: Path, work: Path,
+                       current_db) -> dict:
     src = sqlite3.connect(f"{backup.resolve().as_uri()}?mode=ro", uri=True)
     try:
-        dst = sqlite3.connect(str(dest))
+        dst = sqlite3.connect(str(work))
         try:
             src.backup(dst)
+            # 復元直後 (他の処理が開ける前) に未照合印を確定する。
+            dst.execute(
+                "CREATE TABLE IF NOT EXISTS ledger_settings("
+                "key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            dst.execute(
+                "INSERT INTO ledger_settings(key,value) "
+                "VALUES('restore_unreconciled','1') "
+                "ON CONFLICT(key) DO UPDATE SET value='1'")
+            dst.commit()
         finally:
             dst.close()
     finally:
         src.close()
-    conn = _ro_connect(dest)
+    conn = _ro_connect(work)
     try:
         integrity = _integrity(conn)
         snap = _snapshot(conn) if _REQUIRED_TABLES <= _tables(conn) else None
@@ -549,7 +602,7 @@ def restore_to_separate_path(backup_path: str | Path, dest_path: str | Path,
                 anchor_head = (int(head[0]), str(head[1])) if head else (0, "")
         finally:
             oc.close()
-    wconn = sqlite3.connect(str(dest), timeout=30.0)
+    wconn = sqlite3.connect(str(work), timeout=30.0)
     try:
         wconn.execute(
             "CREATE TABLE IF NOT EXISTS ledger_settings("
@@ -565,8 +618,7 @@ def restore_to_separate_path(backup_path: str | Path, dest_path: str | Path,
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (origin_ledger_id,))
         if origin_ledger_id and anchor_head and anchor_head[1]:
-            import uuid as _uuid
-            restore_id = _uuid.uuid4().hex
+            restore_id = uuid.uuid4().hex
             from agent_large.kernel.ledger import write_restore_anchor
             for key, value in (("restore_id", restore_id),
                                ("restore_anchor_origin_id", origin_ledger_id),
@@ -590,9 +642,6 @@ def restore_to_separate_path(backup_path: str | Path, dest_path: str | Path,
         "integrity_check": integrity,
         "tasks": snap["tasks"] if snap else None,
         "effects": snap["effects"] if snap else None,
-        "unresolved_in_backup": unresolved_effects(dest),
-        "unresolved_in_current": (unresolved_effects(current_db)
-                                  if current_db else []),
     }
 
 

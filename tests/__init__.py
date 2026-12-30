@@ -11,7 +11,7 @@ trust_local_module("tests.")
 
 # 公開入口は外部実行をコード上で保留する (Astra第5回 C-1)。模擬の実行器で
 # 外部経路の内部ロジックを検査する試験だけが、試験専用の経路で保留を解く。
-# 公開入口の保留 (実行0回) は tests/test_astra_round5_hold.py が
+# 公開入口の保留 (実行0回) は tests/test_astra_round5_counterexamples.py などが
 # enforced_for_tests() で保留状態に戻して証明する。
 from agent_large.safety import exthold as _exthold
 

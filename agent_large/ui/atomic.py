@@ -42,6 +42,64 @@ def _fsync_dir(path: Path) -> None:
         os.close(dfd)
 
 
+def _current_points_to(current_link: Path, release_dir: Path) -> bool:
+    """``current`` が今その版を参照しているか (参照中の版は削除しない)。"""
+    try:
+        if not current_link.is_symlink():
+            return False
+        return Path(os.path.realpath(current_link)) \
+            == Path(os.path.realpath(release_dir))
+    except OSError:
+        return True  # 判定できないときは安全側 (削除しない)
+
+
+def _discard_release(current_link: Path, release_dir: Path) -> None:
+    """版を消す。ただし current が参照している版は消さない (R10)。"""
+    if _current_points_to(current_link, release_dir):
+        return
+    shutil.rmtree(release_dir, ignore_errors=True)
+
+
+def _switch_current(out: Path, current_link: Path, releases_dir: Path,
+                    release_dir: Path) -> None:
+    """current を ``release_dir`` へ1回の置換で切り替える (移行用)。
+
+    置換前の失敗なら作りかけの版を消す。置換成功後に同期などで失敗した場合は、
+    current が参照する版を消さず (参照先消失0件)、例外だけを返す。通常更新
+    (publish_set) の切替後の失敗処理と同じ方針。"""
+    tmp_link = out / f".current-{uuid.uuid4().hex[:12]}"
+    try:
+        os.symlink(os.path.join("releases", release_dir.name), tmp_link)
+        os.replace(tmp_link, current_link)
+        _fsync_dir(out)
+    except BaseException:
+        try:
+            tmp_link.unlink()
+        except OSError:
+            pass
+        _discard_release(current_link, release_dir)
+        raise
+
+
+def _sweep_dangling_links(out: Path) -> None:
+    """参照先のない公開リンク (``current/<name>`` を指すのに実体がない) を外す。
+
+    remove 付きの公開が切替後・リンク削除前に停止した場合の残り (OPUS6-C12) を
+    次回の公開で回収する。リンクの名前と結び付け先が一致するものだけが対象。"""
+    try:
+        entries = list(out.iterdir())
+    except OSError:
+        return
+    for link in entries:
+        try:
+            if link.is_symlink() \
+                    and os.readlink(link) == os.path.join("current", link.name) \
+                    and not link.exists():
+                link.unlink()
+        except OSError:
+            pass
+
+
 def _check_name(name: str) -> str:
     text = str(name or "")
     if not text or "/" in text or "\\" in text or text in (".", "..") \
@@ -98,13 +156,10 @@ def _migrate_legacy_files(out: Path, names) -> None:
                     os.fsync(fh.fileno())
             _fsync_dir(release_dir)
             _fsync_dir(releases_dir)
-            tmp_link = out / f".current-{uuid.uuid4().hex[:12]}"
-            os.symlink(os.path.join("releases", version_id), tmp_link)
-            os.replace(tmp_link, current_link)
-            _fsync_dir(out)
         except BaseException:
             shutil.rmtree(release_dir, ignore_errors=True)
             raise
+        _switch_current(out, current_link, releases_dir, release_dir)
     release = Path(os.path.realpath(current_link))
     # 一部の旧ファイルだけが先に移行済みの場合、まだ現行版に無い旧ファイルは
     # 内容をそのまま写した版へ取り込む (現行版の全ファイルは引き継ぐ)。取り込めず
@@ -129,13 +184,10 @@ def _migrate_legacy_files(out: Path, names) -> None:
                     os.fsync(fh.fileno())
             _fsync_dir(adopt_dir)
             _fsync_dir(releases_dir)
-            tmp_link = out / f".current-{uuid.uuid4().hex[:12]}"
-            os.symlink(os.path.join("releases", version_id), tmp_link)
-            os.replace(tmp_link, current_link)
-            _fsync_dir(out)
         except BaseException:
             shutil.rmtree(adopt_dir, ignore_errors=True)
             raise
+        _switch_current(out, current_link, releases_dir, adopt_dir)
         release = Path(os.path.realpath(current_link))
     for name in legacy:
         try:
@@ -175,6 +227,7 @@ def publish_set(out_dir, files: dict, *, only_if_changed: bool = False,
     # 旧形式 (通常ファイル) が残っていれば、先に新旧混在しない形へ移す
     _migrate_legacy_files(out, list(verified))
     current_link = out / "current"
+    _sweep_dangling_links(out)
     existing_dir = None
     if current_link.is_symlink():
         cand = Path(os.path.realpath(current_link))
@@ -277,9 +330,9 @@ def publish_set(out_dir, files: dict, *, only_if_changed: bool = False,
             except OSError:
                 restored = False
             if restored:
-                shutil.rmtree(release_dir, ignore_errors=True)
+                _discard_release(current_link, release_dir)
         else:
-            shutil.rmtree(release_dir, ignore_errors=True)
+            _discard_release(current_link, release_dir)
         raise
 
     # 直近数版を残し、古い版だけ掃除 (読取中の読者を即座に壊さない)
@@ -289,7 +342,7 @@ def publish_set(out_dir, files: dict, *, only_if_changed: bool = False,
              if p.is_dir() and p.name != version_id),
             key=lambda p: p.stat().st_mtime)
         for old in versions[:-2]:
-            shutil.rmtree(old, ignore_errors=True)
+            _discard_release(current_link, old)
     except OSError:
         pass
     return changed if only_if_changed else list(verified.keys())

@@ -355,6 +355,14 @@ class P05LegacyReverifyTests(Tmp):
         return led
 
     def _legacy_done(self):
+        # 仕様変更 (Astra第6回追随 C-4): 旧完了の再検証は pin・操作の確定が旧完了
+        # (done への遷移記録) より前であることをイベント鎖で確認するため、
+        # 完了の記録を実行の後に残す。
+        led = Ledger(str(self.root / "l.db"), clock=lambda: NOW,
+                     evidence_root=str(self.root))
+        with led._write_txn() as txn:
+            led._append_event(txn, "KRN-01", "task_transition", "t",
+                              payload={"from": "running", "to": "done"})
         con = sqlite3.connect(str(self.root / "l.db"))
         con.execute("UPDATE tasks SET state='done' WHERE task_id='t'")
         con.execute("CREATE TABLE IF NOT EXISTS legacy_task_flags ("
