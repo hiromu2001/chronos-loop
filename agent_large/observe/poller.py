@@ -38,12 +38,27 @@ class WatchTarget:
     float_tolerance: float = 0.0              # これ以下の数値変化はノイズ
     confirm_polls: int = 1                    # 変化が何回連続したら発火するか
     error_threshold: int = 3                  # 読み取り失敗が何回連続したら発火するか
+    # AST-04: 値が変わらなくても失効を検出する、差分とは独立の時間イベント。
+    # 値が一度も変わらない誤記録（固定化した誤り）を差分監視だけでは見つけられない。
+    max_age_seconds: Optional[float] = None   # 最終実測からこの秒数を超えたら stale_observation
+    observed_at_fn: Optional[Callable[[], Optional[float]]] = None
+    # 最終実測の日時 (epoch)。未指定: path は更新時刻、value_fn は最後に値が
+    # 変わった（確認された）時刻。
+    expires_at_fn: Optional[Callable[[], Optional[float]]] = None
+    # 証拠・観測の有効期限 (epoch)。到来で evidence_expired
+    recheck_at_fn: Optional[Callable[[], Optional[float]]] = None
+    # 再確認期限 (epoch)。到来で recheck_due。期限が更新されたら再び発火できる
 
     def __post_init__(self):
         if (self.path is None) == (self.value_fn is None):
             raise ValueError(f"{self.name}: path と value_fn はどちらか一方だけ指定する")
         if self.confirm_polls < 1 or self.error_threshold < 1:
             raise ValueError(f"{self.name}: confirm_polls/error_threshold は1以上")
+        if self.max_age_seconds is not None and not (
+                isinstance(self.max_age_seconds, (int, float))
+                and not isinstance(self.max_age_seconds, bool)
+                and self.max_age_seconds > 0):
+            raise ValueError(f"{self.name}: max_age_seconds は正の数")
 
 
 def _strip_noise(value: Any, ignore_keys: frozenset, tolerance: float) -> Any:
@@ -90,6 +105,11 @@ class _TargetState:
     pending_count: int = 0
     error_count: int = 0
     error_reported: bool = False
+    # AST-04: 時間イベントの状態 (旧状態ファイルには無いので既定値で読める)
+    last_change_ts: Optional[float] = None    # 値の最終変化・確認時刻
+    stale_reported: bool = False
+    expiry_reported_for: Optional[float] = None
+    recheck_reported_for: Optional[float] = None
 
 
 class Poller:
@@ -156,7 +176,73 @@ class Poller:
             ev = self._poll_one(target)
             if ev is not None:
                 events.append(ev)
+            # 差分の有無と独立に、実測の経過・証拠の失効・再確認期限を見る (AST-04)
+            events.extend(self._poll_timers(target))
         self._save()
+        return events
+
+    def _call_time(self, fn: Optional[Callable[[], Optional[float]]]
+                   ) -> Optional[float]:
+        if fn is None:
+            return None
+        try:
+            value = fn()
+        except Exception:
+            return None
+        if value is None or isinstance(value, bool) \
+                or not isinstance(value, (int, float)):
+            return None
+        return float(value)
+
+    def _last_observed(self, target: WatchTarget, st: _TargetState
+                       ) -> Optional[float]:
+        explicit = self._call_time(target.observed_at_fn)
+        if explicit is not None:
+            return explicit
+        if target.path is not None:
+            try:
+                return Path(target.path).stat().st_mtime
+            except OSError:
+                return None
+        return st.last_change_ts
+
+    def _poll_timers(self, target: WatchTarget) -> list[Event]:
+        st = self._state[target.name]
+        now = float(self.clock())
+        events: list[Event] = []
+
+        if target.max_age_seconds is not None:
+            seen = self._last_observed(target, st)
+            if seen is None:
+                age = None
+            else:
+                age = now - seen
+            if age is not None and age > target.max_age_seconds:
+                if not st.stale_reported:
+                    st.stale_reported = True
+                    events.append(self._event(
+                        target, "stale_observation",
+                        {"age_seconds": age,
+                         "max_age_seconds": float(target.max_age_seconds),
+                         "last_observed_at": seen}))
+            else:
+                st.stale_reported = False  # 実測が更新された。再び失効したら再発火
+
+        expires = self._call_time(target.expires_at_fn)
+        if expires is not None and now >= expires \
+                and st.expiry_reported_for != expires:
+            st.expiry_reported_for = expires
+            events.append(self._event(
+                target, "evidence_expired",
+                {"expires_at": expires, "expired_for_seconds": now - expires}))
+
+        recheck = self._call_time(target.recheck_at_fn)
+        if recheck is not None and now >= recheck \
+                and st.recheck_reported_for != recheck:
+            st.recheck_reported_for = recheck
+            events.append(self._event(
+                target, "recheck_due",
+                {"recheck_at": recheck, "overdue_seconds": now - recheck}))
         return events
 
     def _poll_one(self, target: WatchTarget) -> Optional[Event]:
@@ -177,6 +263,7 @@ class Poller:
 
         if not st.initialized:
             st.digest, st.initialized = digest, True  # 初回は無言
+            st.last_change_ts = float(self.clock())
             return None
         if digest == st.digest:
             st.pending_digest, st.pending_count = None, 0
@@ -192,6 +279,7 @@ class Poller:
 
         old = st.digest
         st.digest = digest
+        st.last_change_ts = float(self.clock())
         st.pending_digest, st.pending_count = None, 0
         if old is None and digest is not None:
             kind = "appeared"

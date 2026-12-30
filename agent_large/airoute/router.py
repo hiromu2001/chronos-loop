@@ -27,7 +27,8 @@ from .config import ConfigError, ModelSpec, RoutingPolicy, load_policy
 from ..safety import exthold
 from .execgate import (ExecGate, ExecutionRequest, body_digest, capability_of,
                        spec_digest)
-from .resources import ResourcePool, parse_time
+from .resources import (DEFAULT_RECHECK_SECONDS, MAX_LIMIT_HORIZON_SECONDS,
+                        ResourcePool, parse_time, read_limit_time)
 from .store import RereviewBacklog, TranscriptRecord, TranscriptStore
 
 
@@ -38,6 +39,7 @@ class RateLimitError(RateLimited):
 
     def __init__(self, message: str = "rate_limited", *, until=None):
         super().__init__("limited", sent=False, message=message)
+        # 時差のない日時は UTC 補完せず None（解除予定は未確認）として扱う (AST-01)
         self.until = parse_time(until)
 
 
@@ -58,6 +60,20 @@ class Attempt:
     available_at: float | None = None
 
 
+@dataclass(frozen=True)
+class LimitState:
+    """モデルの上限状態の判定結果 (AST-01/02)。
+
+    kind: clear（上限記録なし・失効済み）/ limited（信頼できる上限）/
+          unverified（記録が古い・矛盾・時差なし・異常値。利用可否は未確認）。
+    unverified を「翌日へ延期」へ確定させない。next_check_at に再確認を予約する。"""
+    kind: str
+    until: float | None = None
+    next_check_at: float | None = None
+    reason: str = ""
+    source: str = ""
+
+
 @dataclass
 class RouteOutcome:
     status: str             # ok / held / failed
@@ -70,6 +86,12 @@ class RouteOutcome:
     backlog_entry_ids: list[str] = field(default_factory=list)
     transcript: TranscriptRecord | None = None
     hold_reason: str = ""
+    # AST-03: 必須モデルが使えず保留した時の再確認予約。予約の保存は自動起動の
+    # 保証ではない (recheck_auto_start は常に "not_guaranteed")。
+    recheck_registered: bool = False
+    recheck_entry_id: str = ""
+    recheck_at: float | None = None
+    recheck_auto_start: str = "not_guaranteed"
 
     @property
     def ok(self) -> bool:
@@ -116,18 +138,132 @@ class Router:
             raise ExecutorError(f"実行器が未注入: {spec.key}")
         return fn
 
-    def _limited_until(self, spec: ModelSpec, now: float) -> float | None:
+    _SAME_LIMIT_TOLERANCE = 60.0
+
+    def _limit_state(self, spec: ModelSpec, now: float) -> LimitState:
+        """利用枠記録 (ResourcePool) と解除時刻ファイルから上限状態を決める。
+
+        - 新しい信頼できる観測を優先する。古い ResourcePool の記録が、新しく
+          訂正されたファイルを隠さない (AST-02)。
+        - 観測日時が同じ・不明で値が食い違うなど、競合は「未確認」にする。
+        - 時差のない日時・解釈不能・異常に長い延期・記録日時と矛盾する値は
+          信じず、未確認として再確認の対象にする (AST-01)。
+        """
+        recheck_default = now + DEFAULT_RECHECK_SECONDS
+        pool_until = pool_seen = None
+        pool_bad = False
         if self.pool is not None:
-            until = self.pool.available_at(self._quota_key(spec))
+            qkey = self._quota_key(spec)
+            until = self.pool.available_at(qkey)
             if until is not None and until > now:
-                return until
+                obs = (self.pool.limit_observation(qkey)
+                       if hasattr(self.pool, "limit_observation") else None)
+                pool_until = until
+                pool_seen = (obs or {}).get("observed_at")
+                if until - now > MAX_LIMIT_HORIZON_SECONDS:
+                    pool_bad = True
+        file_until = file_seen = None
+        file_reason = ""
         if spec.limit_file:
             p = Path(spec.limit_file)
             if p.is_file():
-                until = parse_time(p.read_text(encoding="utf-8").strip())
-                if until is not None and until > now:
-                    return until
-        return None
+                text = p.read_text(encoding="utf-8").strip()
+                file_seen = p.stat().st_mtime
+                if text:
+                    reading = read_limit_time(text, now=now,
+                                              observed_at=file_seen)
+                    if reading.usable:
+                        file_until = reading.epoch
+                    else:
+                        file_reason = f"limit_file_{reading.status}"
+        if pool_bad:
+            return LimitState("unverified", None, recheck_default,
+                              "pool_limit_implausible_horizon", "pool")
+        if file_reason:
+            # 使えない記録が新しい (または比較できない) なら、古い ResourcePool の
+            # 上限をそのまま確定させない。新しい観測が信頼できる時だけ優先する。
+            if pool_until is not None and pool_seen is not None \
+                    and file_seen is not None and pool_seen > file_seen:
+                return LimitState("limited", pool_until, pool_until,
+                                  "pool_newer_than_unusable_file", "pool")
+            candidates = [u for u in (pool_until,) if u]
+            return LimitState("unverified", None,
+                              min(candidates + [recheck_default]),
+                              file_reason, "file")
+        if pool_until is not None and file_until is not None:
+            if abs(pool_until - file_until) <= self._SAME_LIMIT_TOLERANCE:
+                return LimitState("limited", file_until, file_until,
+                                  "pool_and_file_agree", "file")
+            if pool_seen is not None and file_seen is not None \
+                    and file_seen != pool_seen:
+                if file_seen > pool_seen:
+                    winner, source, seen = file_until, "file", file_seen
+                    # 新しい訂正を共有の記録へ取り込み、古い記録が以後の
+                    # 利用可否判定（残量判定）に使われ続けないようにする
+                    self._adopt_file_observation(spec, file_until, file_seen)
+                else:
+                    winner, source, seen = pool_until, "pool", pool_seen
+                if winner > now:
+                    return LimitState("limited", winner, winner,
+                                      "newer_observation_wins", source)
+                return LimitState("clear", None, None,
+                                  "newer_observation_expired", source)
+            return LimitState(
+                "unverified", None,
+                min([u for u in (pool_until, file_until) if u and u > now]
+                    + [recheck_default]),
+                "limit_records_conflict", "pool+file")
+        if file_until is not None:
+            if file_until > now:
+                return LimitState("limited", file_until, file_until,
+                                  "file", "file")
+            return LimitState("clear")
+        if pool_until is not None:
+            return LimitState("limited", pool_until, pool_until, "pool", "pool")
+        return LimitState("clear")
+
+    def _adopt_file_observation(self, spec: ModelSpec, until: float,
+                                observed_at: float) -> None:
+        if self.pool is None or not hasattr(self.pool, "limit_observation"):
+            return
+        qkey = self._quota_key(spec)
+        if self.pool.get(qkey) is None:
+            return
+        self.pool.mark_limited(qkey, until, source="limit_file",
+                               observed_at=observed_at)
+
+    def _limited_until(self, spec: ModelSpec, now: float) -> float | None:
+        """互換用: 上限が信頼できる時だけ解除予定を返す（未確認は None）。"""
+        state = self._limit_state(spec, now)
+        return state.until if state.kind == "limited" else None
+
+    def _schedule_recheck(self, outcome: "RouteOutcome", model_key: str,
+                          reason: str, next_check_at: float | None,
+                          now: float) -> None:
+        """必須モデルを使えず保留する時、再確認を永続的に予約する (AST-03)。
+
+        上限・未確認・フロア不足のどれでも、保留と同じ処理で予約を残す。
+        予約の保存だけでは自動起動を保証しない（outcome に明示）。"""
+        if self.backlog is None or not hasattr(self.backlog, "add_recheck"):
+            return
+        due = float(next_check_at) if next_check_at is not None \
+            else now + DEFAULT_RECHECK_SECONDS
+        entry = self.backlog.add_recheck(
+            task_kind=outcome.task_kind, model=model_key, reason=reason,
+            next_check_at=due, ts=now)
+        outcome.recheck_registered = True
+        outcome.recheck_entry_id = entry.entry_id
+        outcome.recheck_at = due
+
+    def _pool_next_check(self, spec: ModelSpec, now: float) -> float:
+        """フロア不足などの再確認時刻。枠のリセット予定があればそれ、無ければ既定間隔。"""
+        if self.pool is not None:
+            res = self.pool.get(self._quota_key(spec))
+            reset = getattr(res, "reset_at", None) if res else None
+            if reset is not None and reset > now \
+                    and reset - now <= MAX_LIMIT_HORIZON_SECONDS:
+                return float(reset)
+        return now + DEFAULT_RECHECK_SECONDS
 
     @staticmethod
     def _quota_key(spec: ModelSpec) -> str:
@@ -194,13 +330,28 @@ class Router:
                 if key == required:
                     return self._hold(outcome, f"required_model_unavailable:{key}")
                 continue
-            until = self._limited_until(spec, now)
-            if until is not None:
+            limit = self._limit_state(spec, now)
+            if limit.kind == "limited":
                 outcome.attempts.append(Attempt(key, spec.effort, "skipped_limited",
-                                                "limit_not_expired", until))
+                                                "limit_not_expired", limit.until))
                 outcome.skipped.append(key)
                 if key == required:
+                    self._schedule_recheck(outcome, key, "required_model_limited",
+                                           limit.until, now)
                     return self._hold(outcome, f"required_model_limited:{key}")
+                continue
+            if limit.kind == "unverified":
+                # 記録が古い・矛盾・時差なし・異常値。利用可否は未確認であり、
+                # 上限として確定させない。次の確認を予約して保留する (AST-01/02)。
+                outcome.attempts.append(Attempt(
+                    key, spec.effort, "skipped_unverified", limit.reason,
+                    limit.next_check_at))
+                outcome.skipped.append(key)
+                if key == required:
+                    self._schedule_recheck(outcome, key, limit.reason,
+                                           limit.next_check_at, now)
+                    return self._hold(
+                        outcome, f"required_model_limit_unverified:{key}")
                 continue
             if self.pool is not None:
                 decision = self.pool.can_use(self._quota_key(spec),
@@ -211,6 +362,9 @@ class Router:
                                                     decision.reason))
                     outcome.skipped.append(key)
                     if key == required:
+                        self._schedule_recheck(
+                            outcome, key, "required_model_below_floor",
+                            self._pool_next_check(spec, now), now)
                         return self._hold(
                             outcome, f"required_model_unavailable:{key}")
                     continue
@@ -271,6 +425,9 @@ class Router:
                             key, spec.effort, "below_floor", decision.reason))
                         outcome.skipped.append(key)
                         if key == required:
+                            self._schedule_recheck(
+                                outcome, key, "required_model_below_floor",
+                                self._pool_next_check(spec, now), now)
                             return self._hold(
                                 outcome, f"required_model_unavailable:{key}")
                         continue
@@ -311,7 +468,10 @@ class Router:
                         pool_key = self._quota_key(spec)
                         if self.pool.get(pool_key) is None:
                             self.pool.upsert({"name": pool_key})
-                        self.pool.mark_limited(pool_key, parse_time(res.until))
+                        self.pool.mark_limited(
+                            pool_key, parse_time(res.until),
+                            source="provider_limit_response",
+                            observed_at=self._clock())
                     outcome.attempts.append(Attempt(
                         key, spec.effort, "rate_limited", "limited",
                         parse_time(res.until)))
@@ -322,6 +482,12 @@ class Router:
                 outcome.skipped.append(key)
                 if key == required:
                     kind = "limited" if res.reason == "limited" else "error"
+                    due = parse_time(res.until) if res.reason == "limited" \
+                        else None
+                    if due is not None and due <= now:
+                        due = None
+                    self._schedule_recheck(outcome, key,
+                                           f"required_model_{kind}", due, now)
                     return self._hold(outcome, f"required_model_{kind}:{key}")
                 continue  # 未送信が確実なので待たず即次段へ
             # 成功 (予約を確定消費として閉じる。二重消費しない)
@@ -399,7 +565,49 @@ class Router:
             outcome.backlog_entry_ids.append(entry.entry_id)
 
     def due_rereviews(self, *, now: float | None = None):
-        """解除済みで再審可能なバックログ (上位復活レビュー用)。"""
+        """解除済みで再審可能なバックログ (上位復活レビュー用)。
+
+        必須モデルの再確認予約 (kind="recheck") は ``due_rechecks`` で分ける。"""
         if self.backlog is None:
             return []
-        return self.backlog.pending(due_before=self._clock() if now is None else now)
+        return [e for e in self.backlog.pending(
+                    due_before=self._clock() if now is None else now)
+                if getattr(e, "kind", "rereview") == "rereview"]
+
+    def due_rechecks(self, *, now: float | None = None):
+        """期限が来た再確認予約 (必須モデルが使えず保留した作業)。
+
+        次回の起動・巡回で必ず確認する。予約の保存は自動起動の保証ではない。"""
+        if self.backlog is None or not hasattr(self.backlog, "due_rechecks"):
+            return []
+        return self.backlog.due_rechecks(
+            now=self._clock() if now is None else now)
+
+    def reevaluate_rechecks(self, *, now: float | None = None) -> list[dict]:
+        """解除予定が訂正された時、待機中の再確認予約を最新の記録で再評価する。
+
+        保存済みの期限を盲信せず、現在の上限状態から期限を再計算する (AST-03)。
+        上限なしなら即時に確認可能、上限ありなら解除予定、未確認なら短い間隔へ。"""
+        if self.backlog is None or not hasattr(self.backlog, "reschedule"):
+            return []
+        at = self._clock() if now is None else now
+        changed: list[dict] = []
+        for e in self.backlog.pending():
+            if getattr(e, "kind", "rereview") != "recheck":
+                continue
+            spec = self.policy.models.get(e.skipped_model)
+            if spec is None:
+                continue
+            state = self._limit_state(spec, at)
+            if state.kind == "clear":
+                new_due = at
+            elif state.kind == "limited":
+                new_due = state.until
+            else:
+                new_due = state.next_check_at
+            if self.backlog.reschedule(e.entry_id, available_at=new_due,
+                                       note=state.reason or state.kind):
+                changed.append({"entry_id": e.entry_id,
+                                "model": e.skipped_model, "state": state.kind,
+                                "old": e.available_at, "new": new_due})
+        return changed

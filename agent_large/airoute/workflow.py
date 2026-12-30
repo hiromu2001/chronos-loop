@@ -68,6 +68,35 @@ CORE_ROLES = tuple(_PROFILE_CORE_ROLES) if _PROFILE_CORE_ROLES else (
 _NO_FALLBACK_STATUSES = ("unknown_result", "pending_host")
 
 
+def stage_input_digest(role: str, prompt: str, diff_id: str = "") -> str:
+    """工程入力の同一性ダイジェスト（run_stage と run_pipeline の共通の正本）。
+
+    CL-05: 単工程APIとパイプラインAPIで、空の差分IDの扱いが違うと同じ入力が
+    別入力に見え、完了済み工程が再発行されていた。両APIはこの1関数だけを使う。
+    差分IDは空でも区切りを含めて計算する（パイプラインが従来から記録している形）。
+    """
+    return hashlib.sha256(
+        f"{role}\n{prompt}\n{diff_id or ''}".encode("utf-8")).hexdigest()
+
+
+def stage_input_digest_forms(role: str, prompt: str,
+                             diff_id: str = "") -> tuple[str, ...]:
+    """同じ入力を表す全ての既存形式（先頭が正本）。既存の完了記録との互換用。
+
+    旧単工程API: ``sha256(role\nprompt)``（reviewで差分IDが本文に無ければ
+    ``prompt\n[diff_id: X]`` を足した本文）。旧パイプライン: 正本と同じ形。
+    本文・役割・差分IDが違えばどの形式にも一致しない（入力変更は別入力のまま）。
+    """
+    forms = [stage_input_digest(role, prompt, diff_id)]
+    plain = hashlib.sha256(f"{role}\n{prompt}".encode("utf-8")).hexdigest()
+    forms.append(plain)
+    if role == "review" and diff_id and diff_id not in prompt:
+        appended = f"{prompt}\n[diff_id: {diff_id}]"
+        forms.append(hashlib.sha256(
+            f"{role}\n{appended}".encode("utf-8")).hexdigest())
+    return tuple(dict.fromkeys(forms))
+
+
 class StageWorkflow:
     """profile の工程割り当てに従って1工程ずつ実行・保留・再開する。"""
 
@@ -1127,11 +1156,14 @@ class StageWorkflow:
                 job_id=job_id, stage_id=stage_id)
         # PRE-C03: 業務キーは job_id + role + 入力ダイジェストから導出する。
         # stage_id は追跡用で、変えても unknown / 完了 / 排他を回避できない。
+        # CL-05: 入力同一性は run_pipeline と同じ関数で、差分ID付与前の本文から作る。
+        digest_forms = stage_input_digest_forms(role, prompt, diff_id)
         if role == "review" and diff_id and diff_id not in prompt:
             prompt = f"{prompt}\n[diff_id: {diff_id}]"
         if not input_digest:
-            input_digest = hashlib.sha256(
-                f"{role}\n{prompt}".encode("utf-8")).hexdigest()
+            input_digest = digest_forms[0]
+        accepted_digests = (set(digest_forms) if input_digest in digest_forms
+                            else {input_digest})
         blocker = self._earlier_stage_blocker(
             job_id, role, require_completed=require_prior_completed)
         if blocker:
@@ -1219,7 +1251,7 @@ class StageWorkflow:
                 or self._completion_valid(done_rec, role, completed_map)):
             same_input = bool(
                 not done_rec.get("input_digest")
-                or done_rec.get("input_digest") == input_digest)
+                or done_rec.get("input_digest") in accepted_digests)
             if desired != MUSE_TARGET or same_input:
                 return self._result(
                     status="held", reason_code="stage_already_completed",
@@ -1579,7 +1611,10 @@ class StageWorkflow:
         rec = completed_map.get(role)
         if not self._completion_valid(rec, role, completed_map):
             return None
-        if str(rec.get("input_digest") or "") != str(input_digest):
+        forms = stage_input_digest_forms(role, prompt, diff_id)
+        accepted = set(forms) if str(input_digest) in forms \
+            else {str(input_digest)}
+        if str(rec.get("input_digest") or "") not in accepted:
             return None
         if str(rec.get("diff_id") or "") != str(diff_id or ""):
             return None
@@ -1644,9 +1679,7 @@ class StageWorkflow:
                 status, reason_code = result["status"], result["reason_code"]
                 break
             stage_diff = diff_id if role == "review" else ""
-            digest = hashlib.sha256(
-                f"{role}\n{prompt}\n{stage_diff}"
-                .encode("utf-8")).hexdigest()
+            digest = stage_input_digest(role, str(prompt), stage_diff)
             if not prior_reexecuted:
                 reused = self._reusable_completed_stage(
                     job_id, role, str(prompt), digest, stage_diff)
@@ -1685,4 +1718,5 @@ class StageWorkflow:
         }
 
 
-__all__ = ["CORE_ROLES", "MUSE_TARGET", "StageWorkflow"]
+__all__ = ["CORE_ROLES", "MUSE_TARGET", "StageWorkflow", "stage_input_digest",
+           "stage_input_digest_forms"]

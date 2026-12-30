@@ -142,8 +142,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
     except LocalLoopError as exc:
         if getattr(args, "json", False):
-            print(json.dumps({"error": str(exc), "initialized": False},
-                             ensure_ascii=False))
+            payload = {"error": str(exc), "initialized": False}
+            if exc.code:
+                payload["code"] = exc.code  # 構造化された原因 (CL-06)
+            print(json.dumps(payload, ensure_ascii=False))
         else:
             print(f"error: {exc}", file=sys.stderr)
         return exc.exit_code

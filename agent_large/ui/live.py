@@ -229,11 +229,19 @@ def parse_work_queue(text: str) -> tuple[list[QueueTask], list[str]]:
 
 
 def _approval_for_task(task_id: str, domain: str, title: str, state: str,
-                       gate: str = "") -> ApprovalCard:
+                       gate: str = "", question: str = "",
+                       targets=()) -> ApprovalCard:
     kind = "user_fact" if state == "blocked-user-fact" else "gate"
+    # CL-08: 表示する質問・対象・判断種別は、承認が束縛する payload と同じ値にする
+    payload = {"task_id": task_id, "state": state, "gate": gate,
+               "decision_kind": kind}
+    if question:
+        payload["question"] = question
+    if targets:
+        payload["target_ids"] = [str(t) for t in targets]
     return ApprovalCard(
         approval_id=f"task:{task_id}:{kind}", domain=domain, title=title,
-        payload={"task_id": task_id, "state": state, "gate": gate},
+        payload=payload,
         risk=("ユーザーの回答待ち" if kind == "user_fact"
               else "ゲート通過の判断待ち"),
         kind=kind, task_id=task_id)
@@ -321,8 +329,10 @@ def read_ledger_snapshot(db_path: str | Path, now: float | None = None) -> dict:
                     raise ValueError(
                         f"ledger schema mismatch: {table} "
                         f"missing={sorted(columns - actual)}")
+            task_cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
+            payload_col = ",payload" if "payload" in task_cols else ""
             tasks = [dict(r) for r in conn.execute(
-                "SELECT task_id,title,domain,state,depends_on,deadline "
+                f"SELECT task_id,title,domain,state,depends_on,deadline{payload_col} "
                 "FROM tasks ORDER BY task_id")]
             eff_cols = {r[1] for r in conn.execute("PRAGMA table_info(effects)")}
             lease_col = "lease_resource" if "lease_resource" in eff_cols \
@@ -350,6 +360,11 @@ def read_ledger_snapshot(db_path: str | Path, now: float | None = None) -> dict:
             t["depends_on"] = json.loads(t["depends_on"] or "[]")
         except (TypeError, ValueError):
             t["depends_on"] = []
+        try:
+            payload = json.loads(t["payload"]) if t.get("payload") else {}
+            t["payload"] = payload if isinstance(payload, dict) else {}
+        except (TypeError, ValueError):
+            t["payload"] = {}
     for e in effects:
         if e.get("result"):
             try:
@@ -397,15 +412,61 @@ def dispatching_is_alive(effect: dict, leases: dict, taken_at: float) -> bool:
             and int(lease_epoch) == int(effect.get("epoch") or 0))
 
 
+def _step_review_classification(db_path, goals, root):
+    """現行の目標設定に照らした確認依頼の分類を、ローカル実行経路と同じ関数で行う。
+
+    (現在要求中のタスクID集合, 現在は聞かない依頼の一覧, 件数, 照合待ち行,
+     照合待ちタスクID集合)。goals と同じ root の台帳だけを対象にする (CL-04)。"""
+    from .. import local_loop as ll
+    root = Path(root)
+    if Path(db_path).resolve() != ll._paths(root)["ledger"].resolve():
+        raise ValueError("goals と台帳が同じルートのものではありません")
+    ll_snap = ll._ledger_snapshot(root)
+    plans = ll._plans(root, ll._validate_goals({"goals": goals}),
+                      tasks=ll_snap["tasks"])
+    inspected = ll._inspect_runtime_state(root, plans, ll_snap)
+    effective = ll._resolve_effective(
+        plans, inspected["by_id"], inspected["reconcile_reasons"],
+        inspected["legacy_unverified_ids"])
+    classified = ll._classify_requests(ll_snap["tasks"], plans, effective)
+    counts, non_current = ll._request_summary(classified)
+    reconcile_rows = [
+        {"task_id": tid,
+         "domain": (inspected["by_id"].get(tid) or {}).get("domain") or "dev",
+         "title": (inspected["by_id"].get(tid) or {}).get("title") or tid,
+         "reasons": list(inspected["reconcile_reasons"].get(tid) or [])}
+        for tid in inspected["needs_reconcile_tasks"]]
+    return ({t["task_id"] for t, _ in classified["current"]}, non_current,
+            counts, reconcile_rows, set(inspected["needs_reconcile_tasks"]))
+
+
 def dashboard_from_ledger(db_path: str | Path, night_results=None,
                           disabled_domains=None, stop_reasons=None,
                           snapshot: dict | None = None,
-                          proposals=None) -> dict:
+                          proposals=None, goals=None, root=None,
+                          night_window=None) -> dict:
     """台帳DB → 一覧画面データ。読取専用で、要判断を種類別に集約する。
 
     snapshot を渡すと、その読取結果だけから生成する (投影・集計・表示を
-    同一スナップショットにするため)。省略時は1回の読取で取る。"""
+    同一スナップショットにするため)。省略時は1回の読取で取る。
+
+    目標設定から作られた確認依頼 (goals_step) は、現行の目標設定 (goals と root)
+    に照らして「現在要求中」だけを要判断に数える。現行依頼の分類はローカル
+    実行経路と同じ関数を使う。goals を渡さない場合、目標設定から作られた確認
+    依頼は現行か判定できないため要判断に数えず、``unclassified_requests`` に
+    分けて示す。夜間成果は検証済みの出所・対象版・検証日時・対象時間帯を持つ
+    ものだけを数える (CL-04)。"""
+    from ..local_loop import _is_step_review
     snap = snapshot if snapshot is not None else read_ledger_snapshot(db_path)
+    current_ids = non_current = request_counts = None
+    reconcile_rows: list[dict] = []
+    reconcile_ids: set[str] = set()
+    if goals is not None:
+        if root is None:
+            raise ValueError("goals を渡す時は root も必要です")
+        (current_ids, non_current, request_counts, reconcile_rows,
+         reconcile_ids) = _step_review_classification(db_path, goals, root)
+    unclassified: list[dict] = []
     items: list[TaskItem] = []
     loops: list[dict] = []
     approvals: list[ApprovalCard] = []
@@ -427,10 +488,25 @@ def dashboard_from_ledger(db_path: str | Path, night_results=None,
         domain = t["domain"] if t["domain"] else infer_domain(t["task_id"], title)
         domain_by_task[t["task_id"]] = domain
         title_by_task[t["task_id"]] = title
-        items.append(TaskItem(t["task_id"], domain, title, t["state"]))
+        items.append(TaskItem(t["task_id"], domain, title, t["state"],
+                              current=not (t["state"] == "done"
+                                           and t["task_id"] in reconcile_ids)))
         if t["state"] in ("blocked-gate", "blocked-user-fact"):
+            task_payload = t.get("payload") or {}
+            if _is_step_review(t):
+                if current_ids is None:
+                    unclassified.append({
+                        "task_id": t["task_id"], "status": "unclassified",
+                        "state": t["state"], "title": title,
+                        "reason": "現行の目標設定と照合できないため、要判断に"
+                                  "数えません"})
+                    continue
+                if t["task_id"] not in current_ids:
+                    continue  # 現在は聞かない依頼 (non_current_requests に出る)
+            question, _ = redact(str(task_payload.get("question") or ""))
             approvals.append(_approval_for_task(
-                t["task_id"], domain, title, t["state"]))
+                t["task_id"], domain, title, t["state"], question=question,
+                targets=list(t.get("depends_on") or [])))
         if t["state"] == "running" and t["task_id"] not in stale_dispatching_tasks:
             loops.append({"loop_id": t["task_id"], "domain": domain,
                           "title": title, "state": "running"})
@@ -469,7 +545,13 @@ def dashboard_from_ledger(db_path: str | Path, night_results=None,
                                 disabled_domains=disabled_domains,
                                 stop_reasons=stop_reasons,
                                 proposals=proposals,
-                                warnings=warnings)
+                                warnings=warnings,
+                                reconcile_items=reconcile_rows,
+                                night_window=night_window)
+    dashboard["unclassified_requests"] = unclassified
+    if non_current is not None:
+        dashboard["non_current_requests"] = non_current
+        dashboard["review_requests"] = request_counts
     dashboard["source"] = {"kind": "ledger", "path": Path(db_path).name,
                            "task_count": len(items), "warnings": warnings,
                            "redactions": redactions,

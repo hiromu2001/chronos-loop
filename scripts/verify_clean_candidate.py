@@ -35,6 +35,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 _BYTECODE = re.compile(r"(^|/)__pycache__(/|$)|\.py[co]$")
 
 
@@ -147,8 +149,36 @@ def find_bytecode(tree: Path) -> list[str]:
     return sorted(found)
 
 
+def check_commit_metadata(root: Path, acknowledged=(), config=None,
+                          revs=("HEAD",)) -> dict:
+    """公開mainから到達できる履歴の署名・メッセージ検査 (PUB-01)。
+
+    個人用の署名情報が残るコミットは不合格にする。履歴の書換えはしない。
+    本人が公開を明示して確認したコミットだけ ``acknowledged`` (SHA先頭一致)
+    に入れると「確認済み」として分けて報告する（件数は隠さない）。
+    今後の署名設定 (user.email) も検査する。"""
+    from agent_large.publish.scanner import (scan_git_history,
+                                             scan_signing_identity)
+    report = scan_git_history(root, config, revs)
+    acks = tuple(a for a in (str(x).strip().lower() for x in acknowledged) if a)
+    pending, confirmed = [], []
+    for f in report.findings:
+        sha = f.path.split(":", 1)[-1].lower() if f.path.startswith("commit:") \
+            else ""
+        if sha and any(sha.startswith(a) or a.startswith(sha) for a in acks):
+            confirmed.append(f.to_dict())
+        else:
+            pending.append(f.to_dict())
+    signing = [f.to_dict() for f in scan_signing_identity(root, config)]
+    return {"commits_checked": report.files_scanned,
+            "findings": pending, "acknowledged_findings": confirmed,
+            "signing_findings": signing,
+            "ok": not pending and not signing}
+
+
 def run(keep: bool = False, index_only: bool = False,
-        skip_tests: bool = False, manifest: bool = False) -> dict:
+        skip_tests: bool = False, manifest: bool = False,
+        acknowledge_commits=()) -> dict:
     tmp = Path(tempfile.mkdtemp(prefix="chronos-clean-candidate-"))
     clean = tmp / "candidate"
     clean.mkdir()
@@ -157,6 +187,8 @@ def run(keep: bool = False, index_only: bool = False,
               "before_bytecode": [], "after_bytecode": [],
               "tests_returncode": None, "tests_summary": "", "ok": False}
     try:
+        report["commit_metadata"] = check_commit_metadata(
+            ROOT, acknowledge_commits)
         env, source = _candidate_index(ROOT, tmp, index_only)
         report["index_source"] = source
         entries = read_index_entries(ROOT, env)
@@ -176,7 +208,8 @@ def run(keep: bool = False, index_only: bool = False,
         report["before_bytecode"] = find_bytecode(clean)
         index_ok = not report["index_problems"] and not report["manifest_mismatch"]
         if skip_tests or not index_ok or report["before_bytecode"]:
-            report["ok"] = False if not skip_tests else index_ok
+            report["ok"] = (False if not skip_tests else index_ok) \
+                and report["commit_metadata"]["ok"]
             if not index_ok:
                 report["tests_summary"] = "インデックス検査不合格のため試験を実行しない"
             return report
@@ -197,7 +230,8 @@ def run(keep: bool = False, index_only: bool = False,
         report["tests_summary"] = " / ".join(tail[-3:])
         report["after_bytecode"] = find_bytecode(clean)
         report["ok"] = (proc.returncode == 0 and not report["before_bytecode"]
-                        and not report["after_bytecode"] and index_ok)
+                        and not report["after_bytecode"] and index_ok
+                        and report["commit_metadata"]["ok"])
         if not report["ok"]:
             report["tests_tail"] = "\n".join(proc.stderr.splitlines()[-40:])
         return report
@@ -218,10 +252,15 @@ def main(argv=None) -> int:
                     help="配布ツリーの全ファイルとSHAを出力する")
     ap.add_argument("--skip-tests", action="store_true",
                     help="インデックス検査と配布ツリー作成だけ行う")
+    ap.add_argument("--acknowledge-commit", action="append", default=[],
+                    metavar="SHA",
+                    help="本人が公開を明示して確認した既存コミット (複数可)。"
+                         "履歴は書き換えず、確認済みとして分けて報告する")
     args = ap.parse_args(argv)
     try:
         report = run(keep=args.keep, index_only=args.index_only,
-                     skip_tests=args.skip_tests, manifest=args.manifest)
+                     skip_tests=args.skip_tests, manifest=args.manifest,
+                     acknowledge_commits=args.acknowledge_commit)
     except (OSError, subprocess.CalledProcessError) as exc:
         print(f"準備に失敗しました: {type(exc).__name__}", file=sys.stderr)
         return 2
@@ -237,6 +276,12 @@ def main(argv=None) -> int:
               f"tests_rc={report['tests_returncode']} ok={report['ok']}")
         for kind, items in report["index_problems"].items():
             print(f"  {kind}: {items[:10]}")
+        cm = report.get("commit_metadata", {})
+        print(f"commit metadata: commits={cm.get('commits_checked')} "
+              f"findings={len(cm.get('findings', []))} "
+              f"acknowledged={len(cm.get('acknowledged_findings', []))} "
+              f"signing={len(cm.get('signing_findings', []))} "
+              f"ok={cm.get('ok')}")
         print(report["tests_summary"])
         if not report["ok"] and report.get("tests_tail"):
             print(report["tests_tail"])

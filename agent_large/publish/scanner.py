@@ -14,9 +14,11 @@ import fnmatch
 import json
 import math
 import re
+import subprocess
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Iterable
 
 def _join(*parts: str) -> str:
     return "".join(parts)
@@ -35,6 +37,7 @@ CAT_FORBIDDEN_FILE = "FORBIDDEN_FILE"
 CAT_DATA_FILE = "DATA_FILE"
 CAT_SYMLINK = "SYMLINK"
 CAT_HIGH_ENTROPY = "HIGH_ENTROPY"
+CAT_COMMIT_METADATA = "COMMIT_METADATA"  # PUB-01: Git履歴の署名・メッセージ
 
 # 走査対象から外すディレクトリ（履歴・キャッシュ。抽出でも除外される）
 SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv",
@@ -122,6 +125,9 @@ class PublishConfig:
     extra_restricted_markers: tuple[str, ...] = ()
     entropy_check: bool = True
     entropy_threshold: float = 4.8
+    # PUB-01: 公開が本人の明示的な意図だと確認済みの署名メールアドレス
+    # （完全一致・大文字小文字無視）。既定は空＝noreply形式だけを許す。
+    allowed_commit_emails: tuple[str, ...] = ()
 
     @classmethod
     def from_overlay(cls, overlay: dict) -> "PublishConfig":
@@ -320,3 +326,143 @@ def scan_tree(root: str | Path, config: PublishConfig | None = None) -> ScanRepo
     walk(root)
     report.findings.sort(key=lambda f: (f.path, f.line, f.category))
     return report
+
+
+# ------------------------------------------------------------ PUB-01 履歴検査
+@dataclass(frozen=True)
+class CommitInfo:
+    """公開履歴の1コミット分の署名・メッセージ（本文の差分は含まない）。"""
+    sha: str
+    author_name: str = ""
+    author_email: str = ""
+    committer_name: str = ""
+    committer_email: str = ""
+    message: str = ""
+
+
+_NOREPLY_LOCAL = re.compile(r"^(?:\d+\+)?[A-Za-z0-9._-]*no-?reply[A-Za-z0-9._-]*$",
+                            re.IGNORECASE)
+_NOREPLY_DOMAIN_SUFFIXES = ("noreply.github.com",)
+
+
+def is_noreply_identity(email: str, config: PublishConfig | None = None) -> bool:
+    """公開してよい署名メールか。noreply形式・例示用ドメイン・明示許可だけが真。
+
+    個人のメールアドレスは、本人が公開を明示して ``allowed_commit_emails`` に
+    入れた場合だけ許す（既定では許さない）。空のメールも許さない。"""
+    cfg = config or PublishConfig()
+    value = (email or "").strip().lower()
+    if not value or "@" not in value:
+        return False
+    if value in {e.strip().lower() for e in cfg.allowed_commit_emails}:
+        return True
+    local, _, domain = value.rpartition("@")
+    if domain in _EMAIL_ALLOWED_DOMAINS:
+        return True
+    if any(domain == suf or domain.endswith("." + suf)
+           for suf in _NOREPLY_DOMAIN_SUFFIXES):
+        return True
+    return bool(_NOREPLY_LOCAL.match(local))
+
+
+def scan_commit_metadata(commits: Iterable[CommitInfo],
+                         config: PublishConfig | None = None) -> list[Finding]:
+    """コミットの署名（Author・Committer）とメッセージを走査する (PUB-01)。
+
+    検出値（氏名・メールの字面）は結果に含めない。コミットは短縮SHAで示す。
+    """
+    cfg = config or PublishConfig()
+    proper = cfg.effective_proper_nouns()
+    findings: list[Finding] = []
+    for c in commits:
+        ref = f"commit:{c.sha[:12]}"
+        for role, name, email in (("author", c.author_name, c.author_email),
+                                  ("committer", c.committer_name,
+                                   c.committer_email)):
+            if not is_noreply_identity(email, cfg):
+                findings.append(Finding(ref, 0, CAT_COMMIT_METADATA,
+                                        f"{role}_email_not_noreply"))
+            if any(n.casefold() in (name or "").casefold() for n in proper):
+                findings.append(Finding(ref, 0, CAT_COMMIT_METADATA,
+                                        f"{role}_name_proper_noun"))
+        for lineno, line in enumerate((c.message or "").splitlines(), start=1):
+            for em in _EMAIL.finditer(line):
+                if not is_noreply_identity(em.group(0), cfg):
+                    findings.append(Finding(ref, lineno, CAT_COMMIT_METADATA,
+                                            "message_email_not_noreply"))
+            for name_, pattern in _PERSONAL_PATH_PATTERNS:
+                if pattern.search(line):
+                    findings.append(Finding(ref, lineno, CAT_COMMIT_METADATA,
+                                            f"message_{name_}"))
+            if any(n.casefold() in line.casefold() for n in proper):
+                findings.append(Finding(ref, lineno, CAT_COMMIT_METADATA,
+                                        "message_proper_noun"))
+    return findings
+
+
+_FIELD_SEP = "\x1f"
+_RECORD_SEP = "\x1e"
+
+
+def read_git_history(repo: str | Path,
+                     revs: Iterable[str] = ("HEAD",)) -> list[CommitInfo]:
+    """指定した版（既定: HEAD）から到達できる全コミットの署名とメッセージを読む。
+
+    読めない場合は例外（呼び出し側が不合格として扱う。黙って0件にしない）。"""
+    fmt = _FIELD_SEP.join(["%H", "%an", "%ae", "%cn", "%ce", "%B"]) + _RECORD_SEP
+    proc = subprocess.run(
+        ["git", "log", f"--format={fmt}", *revs, "--"],
+        cwd=str(repo), capture_output=True, check=True)
+    text = proc.stdout.decode("utf-8", errors="replace")
+    commits: list[CommitInfo] = []
+    for rec in text.split(_RECORD_SEP):
+        rec = rec.strip("\n")
+        if not rec.strip():
+            continue
+        parts = rec.split(_FIELD_SEP)
+        if len(parts) != 6:
+            raise ValueError("git log の出力を解釈できません")
+        commits.append(CommitInfo(parts[0].strip(), parts[1], parts[2],
+                                  parts[3], parts[4], parts[5]))
+    return commits
+
+
+def scan_git_history(repo: str | Path, config: PublishConfig | None = None,
+                     revs: Iterable[str] = ("HEAD",)) -> ScanReport:
+    """公開mainから到達できる履歴の署名・メッセージ検査 (PUB-01)。
+
+    履歴を読めないときは例外ではなく ``history_unreadable`` の検出として返す
+    （読めないまま0件合格にしない）。"""
+    report = ScanReport()
+    try:
+        commits = read_git_history(repo, revs)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        report.findings.append(Finding("git-history", 0, CAT_COMMIT_METADATA,
+                                       "history_unreadable"))
+        return report
+    report.files_scanned = len(commits)
+    report.findings.extend(scan_commit_metadata(commits, config))
+    return report
+
+
+def scan_signing_identity(repo: str | Path,
+                          config: PublishConfig | None = None) -> list[Finding]:
+    """今後のコミットの署名設定 (user.email / user.name) を検査する (PUB-01)。
+
+    設定が無い・読めない場合も検出にする（個人用の既定値で署名され得る）。"""
+    cfg = config or PublishConfig()
+    findings: list[Finding] = []
+
+    def read(key: str) -> str:
+        proc = subprocess.run(["git", "config", "--get", key], cwd=str(repo),
+                              capture_output=True)
+        return proc.stdout.decode("utf-8", errors="replace").strip()
+
+    try:
+        email = read("user.email")
+    except OSError:
+        email = ""
+    if not is_noreply_identity(email, cfg):
+        findings.append(Finding("git-config", 0, CAT_COMMIT_METADATA,
+                                "signing_email_not_noreply"))
+    return findings

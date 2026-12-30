@@ -21,26 +21,119 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-def parse_time(value) -> float | None:
-    """epoch 数値 / ISO8601 文字列 / None を epoch 秒へ。解釈不能は None。"""
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    text = str(value).strip()
+# 解除予定として信じてよい最大の先読み。これを超える値は「異常に長い延期」として
+# 再確認対象にする (AST-01)。週次の枠でも8日を超えない。
+MAX_LIMIT_HORIZON_SECONDS = 8 * 86400
+# 利用可否を確認できない時の既定の再確認間隔 (AST-03)。
+DEFAULT_RECHECK_SECONDS = 900.0
+# 「利用可能を確認した」と言ってよい観測の出所。ファイルに書かれた時刻を読んだ
+# だけでは、モデルが応答した証拠にならない (AST-02)。
+AVAILABILITY_EVIDENCE_SOURCES = frozenset({"work_response", "host_check"})
+
+
+class TimeZoneRequired(ValueError):
+    """時差のない日時文字列。UTCなどで補完せず、解除時刻として受理しない (AST-01)。"""
+
+
+def _parse_time_text(text: str) -> tuple[float | None, str]:
+    """(epoch または None, 状態)。状態は ok / no_timezone / invalid / missing。"""
+    text = text.strip()
     if not text:
-        return None
+        return None, "missing"
     try:
-        return float(text)
+        return float(text), "ok"
     except ValueError:
         pass
     try:
         dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
-        return None
+        return None, "invalid"
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
+        # 時差が無い日時を、特定の時差 (UTC) だと決めつけない (AST-01)。
+        return None, "no_timezone"
+    return dt.timestamp(), "ok"
+
+
+def parse_time(value) -> float | None:
+    """epoch 数値 / 時差つきISO8601文字列 / None を epoch 秒へ。
+
+    解釈不能と、時差のない日時文字列は None（UTC補完しない。AST-01）。
+    なぜ None かを区別したい呼び出し側は ``read_limit_time`` を使う。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(float(value)) else None
+    return _parse_time_text(str(value))[0]
+
+
+def parse_time_strict(value, name: str = "time") -> float | None:
+    """設定・記録への書込み用。時差のない日時は TimeZoneRequired で拒否する。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} は日時として解釈できない: {value!r}")
+    if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            raise ValueError(f"{name} は有限の数値でなければならない: {value!r}")
+        return float(value)
+    epoch, state = _parse_time_text(str(value))
+    if state == "no_timezone":
+        raise TimeZoneRequired(
+            f"{name} に時差がありません。時差つき (例: +09:00 / Z) で記録してください")
+    if state == "missing":
+        return None
+    if epoch is None:
+        raise ValueError(f"{name} は日時として解釈できない")
+    return epoch
+
+
+@dataclass(frozen=True)
+class LimitTimeReading:
+    """解除予定の読取結果。値だけでなく「信じてよいか」を持つ (AST-01)。
+
+    status: ok / missing / no_timezone / invalid / implausible_horizon /
+            contradicts_observation
+    ``usable`` が真のときだけ ``epoch`` を解除予定として使える。"""
+    epoch: float | None
+    status: str
+    detail: str = ""
+
+    @property
+    def usable(self) -> bool:
+        return self.status == "ok" and self.epoch is not None
+
+
+def read_limit_time(value, *, now: float, observed_at: float | None = None,
+                    max_horizon: float = MAX_LIMIT_HORIZON_SECONDS
+                    ) -> LimitTimeReading:
+    """解除予定の文字列・数値を、記録の整合性まで確認して読む (AST-01)。
+
+    - 時差なし → no_timezone（UTC補完しない。再確認対象）
+    - 解釈不能 → invalid
+    - 現在より ``max_horizon`` より先 → implausible_horizon（異常に長い延期）
+    - 記録した日時 (observed_at) 以前の解除予定 → contradicts_observation
+    """
+    if value is None:
+        return LimitTimeReading(None, "missing")
+    if isinstance(value, bool):
+        return LimitTimeReading(None, "invalid")
+    if isinstance(value, (int, float)):
+        epoch, state = float(value), "ok"
+        if not math.isfinite(epoch):
+            return LimitTimeReading(None, "invalid")
+    else:
+        epoch, state = _parse_time_text(str(value))
+    if state != "ok" or epoch is None:
+        return LimitTimeReading(None, state if state != "ok" else "invalid")
+    if epoch - now > max_horizon:
+        return LimitTimeReading(epoch, "implausible_horizon",
+                                f"horizon>{max_horizon:.0f}s")
+    if observed_at is not None and epoch <= observed_at:
+        return LimitTimeReading(epoch, "contradicts_observation",
+                                "reset_not_after_observation")
+    return LimitTimeReading(epoch, "ok")
 
 
 def _valid_cost(value, name="cost_pct") -> float:
@@ -71,7 +164,8 @@ def _validate_resource(r: "Resource") -> "Resource":
                                          maximum=100.0) or 0.0
     r.emergency_floor_pct = _valid_optional_amount(
         r.emergency_floor_pct, "emergency_floor_pct", maximum=100.0)
-    for fname in ("reset_at", "expires_at", "limited_until", "updated_ts"):
+    for fname in ("reset_at", "expires_at", "limited_until", "updated_ts",
+                  "limit_observed_at"):
         v = getattr(r, fname)
         if v is not None:
             if isinstance(v, bool) or not isinstance(v, (int, float)) \
@@ -98,6 +192,10 @@ class Resource:
     limited_until: float | None = None    # 上限到達中の解除予定
     updated_ts: float = 0.0
     note: str = ""
+    # 解除予定の出所 (AST-02)。新しい信頼できる観測を優先し、競合は未確認にする。
+    limit_observed_at: float | None = None   # 解除予定を観測・記録した日時
+    limit_source: str = ""                   # provider_limit_response / host_check / ...
+    limit_revision: int = 0                  # 記録の版 (更新ごとに増える)
 
     def is_limited(self, now: float) -> bool:
         return self.limited_until is not None and self.limited_until > now
@@ -152,16 +250,24 @@ class ResourcePool:
                 remaining_pct=resource.get("remaining_pct"),
                 remaining_units=resource.get("remaining_units"),
                 unit=str(resource.get("unit", "")),
-                reset_at=parse_time(resource.get("reset_at")),
-                expires_at=parse_time(resource.get("expires_at")),
+                reset_at=parse_time_strict(resource.get("reset_at"), "reset_at"),
+                expires_at=parse_time_strict(resource.get("expires_at"),
+                                             "expires_at"),
                 floor_pct=resource.get("floor_pct", 0.0),
                 emergency_floor_pct=resource.get("emergency_floor_pct"),
                 locked=resource.get("locked", False),
-                limited_until=parse_time(resource.get("limited_until")),
-                note=str(resource.get("note", "")))
+                limited_until=parse_time_strict(resource.get("limited_until"),
+                                                "limited_until"),
+                note=str(resource.get("note", "")),
+                limit_observed_at=resource.get("limit_observed_at"),
+                limit_source=str(resource.get("limit_source", "")),
+                limit_revision=int(resource.get("limit_revision", 0) or 0))
         _validate_resource(resource)
         with self._lock:
             resource.updated_ts = self._clock()
+            if resource.limited_until is not None \
+                    and resource.limit_observed_at is None:
+                resource.limit_observed_at = resource.updated_ts
             self._resources[resource.name] = resource
             return resource
 
@@ -173,13 +279,68 @@ class ResourcePool:
         with self._lock:
             return sorted(self._resources)
 
-    def mark_limited(self, name: str, until) -> Resource:
-        """上限到達を記録する (limits/<model>.until 相当)。"""
+    def mark_limited(self, name: str, until, *, source: str = "",
+                     observed_at: float | None = None) -> Resource:
+        """上限到達を記録する (limits/<model>.until 相当)。
+
+        時差のない日時文字列は受理しない (AST-01)。観測日時・出所・版を残し、
+        古い通知が遅れて届いても新しい観測を巻き戻さない (AST-02)。
+        until が None の場合は、上限情報なし（解除予定を記録しない）。"""
+        epoch = parse_time_strict(until, "limited_until")
         with self._lock:
             r = self._require(name)
-            r.limited_until = parse_time(until)
+            seen = float(self._clock() if observed_at is None else observed_at)
+            if r.limit_observed_at is not None and seen < r.limit_observed_at:
+                return r  # 遅れて届いた古い観測。新しい記録を巻き戻さない
+            r.limited_until = epoch
+            r.limit_observed_at = seen
+            r.limit_source = str(source or "")
+            r.limit_revision = int(r.limit_revision) + 1
             r.updated_ts = self._clock()
             return r
+
+    def record_available(self, name: str, *, observed_at: float | None = None,
+                         source: str = "work_response") -> Resource:
+        """実際の応答成功を記録し、それより古い上限記録を失効させる (AST-02)。
+
+        遅れて届いた古い上限観測（observed_at が成功より前）は無視される。
+        出所は応答成功の証拠 (work_response / host_check) だけ。ファイルを読んだ
+        だけの観測を「利用可能」へ昇格させない。"""
+        if source not in AVAILABILITY_EVIDENCE_SOURCES:
+            raise ValueError(
+                f"応答成功の出所は {sorted(AVAILABILITY_EVIDENCE_SOURCES)} だけ: "
+                f"{source!r}")
+        with self._lock:
+            r = self._require(name)
+            seen = float(self._clock() if observed_at is None else observed_at)
+            if r.limit_observed_at is not None and seen < r.limit_observed_at:
+                return r
+            r.limited_until = None
+            r.limit_observed_at = seen
+            r.limit_source = str(source or "")
+            r.limit_revision = int(r.limit_revision) + 1
+            r.updated_ts = self._clock()
+            return r
+
+    def limit_observation(self, name: str) -> dict | None:
+        """解除予定の観測記録 (出所・観測日時・版)。未登録は None。"""
+        with self._lock:
+            r = self._resources.get(name)
+            if r is None:
+                return None
+            confirmed = (r.limited_until is None
+                         and r.limit_observed_at is not None
+                         and r.limit_source in AVAILABILITY_EVIDENCE_SOURCES)
+            return {"limited_until": r.limited_until,
+                    "observed_at": (r.limit_observed_at
+                                    if r.limit_observed_at is not None
+                                    else (r.updated_ts or None)),
+                    "source": r.limit_source, "revision": r.limit_revision,
+                    # 応答成功の証拠があるときだけ「確認済み」。それ以外は未確認
+                    "availability": ("available_confirmed" if confirmed
+                                     else "limit_recorded"
+                                     if r.limited_until is not None
+                                     else "unverified")}
 
     def clear_limit(self, name: str) -> None:
         with self._lock:
@@ -390,6 +551,9 @@ class ResourcePool:
                 "limited_until": r.limited_until,
                 "available": not r.is_limited(now),
                 "updated_ts": r.updated_ts, "note": r.note,
+                "limit_observed_at": r.limit_observed_at,
+                "limit_source": r.limit_source,
+                "limit_revision": r.limit_revision,
             })
         return rows
 
@@ -459,7 +623,10 @@ class FileResourcePool(ResourcePool):
                 locked=d.get("locked", False),
                 limited_until=d.get("limited_until"),
                 updated_ts=d.get("updated_ts", 0.0),
-                note=str(d.get("note", ""))))
+                note=str(d.get("note", "")),
+                limit_observed_at=d.get("limit_observed_at"),
+                limit_source=str(d.get("limit_source", "")),
+                limit_revision=int(d.get("limit_revision", 0) or 0)))
             except (ValueError, KeyError, TypeError) as exc:
                 raise RuntimeError("quota pool state is corrupt") from exc
         rsv_map = {}
@@ -517,12 +684,28 @@ class FileResourcePool(ResourcePool):
             self._sync_from_disk()
             return super().names()
 
-    def mark_limited(self, name: str, until) -> Resource:
+    def mark_limited(self, name: str, until, *, source: str = "",
+                     observed_at: float | None = None) -> Resource:
         with self._file_locked():
             self._sync_from_disk()
-            res = super().mark_limited(name, until)
+            res = super().mark_limited(name, until, source=source,
+                                       observed_at=observed_at)
             self._flush_to_disk()
             return res
+
+    def record_available(self, name: str, *, observed_at: float | None = None,
+                         source: str = "work_response") -> Resource:
+        with self._file_locked():
+            self._sync_from_disk()
+            res = super().record_available(name, observed_at=observed_at,
+                                           source=source)
+            self._flush_to_disk()
+            return res
+
+    def limit_observation(self, name: str) -> dict | None:
+        with self._file_locked():
+            self._sync_from_disk()
+            return super().limit_observation(name)
 
     def clear_limit(self, name: str) -> None:
         with self._file_locked():

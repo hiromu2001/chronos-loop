@@ -37,6 +37,20 @@ python3 -m agent_large.ui.live --ledger-db <ledger.sqlite> --out <出力先>
   作らない。欠落・スキーマ不一致は失敗として出す。
 - 夜間記録の入力がなければ夜間成果は「未測定」。観測済みで0件の場合だけ
   0件と表示する。実行中・着手可能が0件なら「待機中」と表示する。
+- 夜間成果として数えるのは、検証済みの証拠・検証日時（時差つき）・成果ID・出所・
+  対象の入力版・対象時間帯がそろったものだけ。足りないものは
+  `overview.unverified_night_results`（参考情報）に分け、対象時間帯より前の有効な
+  成果は `overview.earlier_results`（過去の有効成果）に分けて、その夜の新成果に
+  数えない。
+- 照合待ち（成果物・検証記録・回答の証拠を再検証できない完了）は、完了・待機中に
+  見せない。`overview.status` は `needs_reconcile`、件数と理由は
+  `overview.needs_reconcile_items`、`status` の `done`（現在有効な完了）と
+  `done_history`（履歴上の完了）は分けて数える。朝夜報・HTML・JSON・`status` は
+  同じ判定結果から作る。
+- 目標設定から作られた確認依頼は、現行の目標設定に照らして「現在要求中」だけを
+  要判断に数える（`dashboard_from_ledger(..., goals=, root=)`）。目標設定を渡さない
+  呼出しでは `unclassified_requests` に分ける。要判断カードは質問・対象・判断種別を
+  承認が束縛する内容と同じ値で表示する。
 - URL・メール・トークン様式は表示前に伏せ、件数を `source.redactions` に出す。
 - 解釈できないキュー行・宣言件数との不一致は `source.warnings` に
   行番号と理由コードだけを残す（入力行そのものは出さない）。
@@ -57,6 +71,33 @@ python3 -m agent_large.metrics.collector --ledger-db <ledger.sqlite>  # DB単独
   入力ログなしは未測定で、観測済み0件と区別する。基準0件からの削減率は
   未定義とし、「催促ゼロ維持」を別指標で示す。
 - 出典（キュー/台帳/両方）が基準値と変わった差分は比較不能と示す。
+
+## 利用可否の記録と再確認（必須モデルの待機）
+
+- 解除時刻は時差つきで記録する。時差のない日時はUTCなどで補完せず解除予定として
+  受理しない（`parse_time` は None、`parse_time_strict` は `TimeZoneRequired`）。
+  異常に長い延期・記録日時と矛盾する値・解釈不能な値は「未確認」にする。
+- 利用枠の記録（ResourcePool）と解除時刻ファイルは、観測日時・出所・版で比べる。
+  新しい信頼できる観測を優先し、食い違いを比べられない時は未確認として扱い、
+  翌日への延期を確定しない。ファイルを読んだだけでは「利用可能」にしない
+  （`limit_observation()["availability"]` は応答成功の記録があるときだけ
+  `available_confirmed`）。遅れて届いた古い上限通知は新しい成功を巻き戻さない。
+- 必須モデルが使えず保留した作業は、再審バックログに `kind="recheck"` の
+  再確認予約を残す（`Router.due_rechecks` / `reevaluate_rechecks`）。予約の保存は
+  自動起動の保証ではなく、次回の起動・巡回で期限超過を必ず確認する前提。
+- `observe.poller.WatchTarget` は、差分とは別に `max_age_seconds`（最終実測からの
+  経過）・`expires_at_fn`（証拠の失効）・`recheck_at_fn`（再確認期限）で
+  `stale_observation` / `evidence_expired` / `recheck_due` を発火できる。
+
+## 公開前の履歴検査（署名・メッセージ）
+
+- `publish.scan_git_history` は、公開mainから到達できる全コミットの Author・
+  Committer のメールとメッセージを検査する（noreply形式・例示用ドメイン・明示許可
+  `allowed_commit_emails` だけ通す）。`scan_signing_identity` は今後の署名設定
+  （`user.email`）を検査する。
+- `scripts/verify_clean_candidate.py` は上記を不合格条件に含める。履歴は書き換えない。
+  本人が公開を明示したコミットだけ `--acknowledge-commit <SHA>` で確認済みとして
+  分けて報告できる。
 
 ## 外部効果の承認（実行直前ゲート）
 

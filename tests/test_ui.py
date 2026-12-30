@@ -22,7 +22,13 @@ def sample_dashboard():
             ApprovalCard("a1", "research", "提出してよいか", {"ref": "cand-1"}, "枠消費"),
             ApprovalCard("a2", "dev", "公開してよいか", {"repo": "x"}),
         ],
-        night_results=[NightResult("research", "夜間探索完了", "候補1件", 3)],
+        # 成果として数えるには、検証済みの出所・対象版・検証日時・対象時間帯が必要 (CL-04)
+        night_results=[NightResult(
+            "research", "夜間探索完了", "候補1件", 3,
+            verified_at="2026-12-30T03:00:00+09:00", outcome_id="out-1",
+            reference="artifacts/out-1.json", input_version="v1",
+            window_start="2026-12-29T22:00:00+09:00",
+            window_end="2026-12-30T06:00:00+09:00")],
         running_loops=[{"loop_id": "L1", "domain": "research", "title": "探索", "state": "running"}],
         disabled_domains=["routine"],
         kpis={"study": {"進捗": "3章/21章"}},

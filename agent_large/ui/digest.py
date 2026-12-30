@@ -20,6 +20,8 @@ def _domain_line(tab: dict) -> str:
         parts.append(f"失敗{c['failed']}件")
     if c["held"]:
         parts.append(f"保留{c['held']}件")
+    if tab.get("done_unverified"):
+        parts.append(f"照合待ち{tab['done_unverified']}件")
     head = f"【{tab['label']}】"
     if tab["disabled"]:
         head += "⚠️停止中（障害のため自動停止）"
@@ -60,6 +62,10 @@ def build_digest(
         names = "、".join(d["label"] for d in ov["disabled_domains"])
         lines.append(f"結論: ⚠️{names} が停止中です。自動実行は止め、"
                      "先に停止理由と照合待ちを確認してください。")
+    elif ov.get("needs_reconcile_items"):
+        lines.append(f"結論: ⚠️照合待ちが{ov['needs_reconcile']}件あります。"
+                     "再実行せず、成果物・記録と照合してください"
+                     "（完了・待機中ではありません）。")
     elif ov.get("warning_count") or ov.get("unknown_domain_task_count") \
             or ov.get("unknown_state_task_count"):
         lines.append("結論: ⚠️読み取れない行・分野不明・状態不明があります。"
@@ -88,7 +94,20 @@ def build_digest(
         summary = f" — {n['summary']}" if n["summary"] else ""
         when = f"／検証 {n['verified_at']}" if n.get("verified_at") else ""
         ref = f"／参照 {n['reference']}" if n.get("reference") else ""
-        lines.append(f"・【{n['domain_label']}】{n['title']}{summary}{ev}{when}{ref}")
+        span = (f"／対象時間帯 {n['window_start']}〜{n['window_end']}"
+                if n.get("window_start") and n.get("window_end") else "")
+        lines.append(
+            f"・【{n['domain_label']}】{n['title']}{summary}{ev}{when}{ref}{span}")
+    if ov.get("unverified_night_result_count"):
+        lines.append(
+            f"参考情報（検証済みの証拠が足りず成果に数えない）: "
+            f"{ov['unverified_night_result_count']}件")
+        for n in ov["unverified_night_results"]:
+            lines.append(f"・【{n['domain']}】{n['title']}"
+                         f"（不足: {'、'.join(n.get('missing') or [])}）")
+    if ov.get("earlier_results"):
+        lines.append(f"過去の有効成果（今回の対象時間帯には数えない）: "
+                     f"{len(ov['earlier_results'])}件")
 
     lines.append(f"稼働中のループ: {ov['running_loop_count']}件")
     for loop in ov["running_loops"]:
@@ -103,8 +122,12 @@ def build_digest(
 
     # 数値
     c = ov["counts"]
+    history = ov.get("completed_history", c["done"])
+    current = ov.get("completed_current", c["done"])
+    done_text = f"完了{current}" if history == current else (
+        f"現在有効な完了{current}（履歴上の完了{history}）")
     lines.append(
-        f"数値: 全タスク{ov['task_total']}件（完了{c['done']}／実行中{c['running']}／"
+        f"数値: 全タスク{ov['task_total']}件（{done_text}／実行中{c['running']}／"
         f"着手可能{c['ready']}／失敗{c['failed']}）、承認待ち{ov['approval_count']}件"
     )
     if ov["unknown_domain_task_count"]:
@@ -121,7 +144,9 @@ def build_digest(
         for a in ov["approvals"]:
             risk = f"／リスク: {a['risk']}" if a["risk"] else ""
             label = kind_label.get(a.get("kind", "other"), "要判断")
-            lines.append(f"・[{label}]【{a['domain_label']}】{a['title']}{risk}")
+            question = f"／質問: {a['question']}" if a.get("question") else ""
+            lines.append(
+                f"・[{label}]【{a['domain_label']}】{a['title']}{question}{risk}")
 
     # 分野アダプタの提案 (設定の閾値で決まる)
     if ov.get("proposals"):

@@ -46,8 +46,12 @@ def _approval_html(a: dict) -> str:
     sha = _e(a["payload_sha"])
     kind = {"gate": "要承認", "user_fact": "要回答",
             "reconcile": "照合待ち", "recovery": "回復待ち"}.get(a.get("kind", "other"), "要判断")
+    question = a.get("question") or ""
+    targets = [t for t in (a.get("target_ids") or []) if t]
     return (
         f"<li>[{_e(kind)}]【{_e(a['domain_label'])}】{_e(a['title'])}"
+        + (f"／質問: {_e(question)}" if question else "")
+        + (f"／対象: {_e('、'.join(targets))}" if targets else "")
         + (f"／リスク: {_e(a['risk'])}" if a.get("risk") else "")
         + f' <button type="button" disabled data-payload-sha="{sha}"'
         ' title="承認はペイロードSHA束縛トークンを通す前提の表示のみ">承認（表示のみ）</button>'
@@ -74,11 +78,27 @@ def render_html(dashboard: dict, title: str = "一覧画面") -> str:
     for d in ov["disabled_domains"]:
         parts.append(f'<p class="disabled">⚠️【{_e(d["label"])}】障害のため停止中</p>')
     c = ov["counts"]
+    history = ov.get("completed_history", c["done"])
+    current = ov.get("completed_current", c["done"])
+    done_text = f"完了{current}" if history == current else (
+        f"現在有効な完了{current}（履歴上の完了{history}）")
     parts.append(
-        f"<p>全タスク{ov['task_total']}件（完了{c['done']}／実行中{c['running']}／"
+        f"<p>全タスク{ov['task_total']}件（{done_text}／実行中{c['running']}／"
         f"着手可能{c['ready']}／失敗{c['failed']}）／承認待ち{ov['approval_count']}件／"
         f"稼働ループ{ov['running_loop_count']}件</p>"
     )
+    # CL-03: 照合待ちは完了・待機に見せない。件数と理由を先頭付近に出す
+    if ov.get("needs_reconcile"):
+        parts.append(f'<p class="disabled">⚠️照合待ち{ov["needs_reconcile"]}件'
+                     "（再実行せず成果物・記録と照合してください。"
+                     "完了や待機中ではありません）</p>")
+        if ov.get("needs_reconcile_items"):
+            parts.append("<ul>")
+            for item in ov["needs_reconcile_items"]:
+                reasons = "／".join(item.get("reasons") or ["要照合"])
+                parts.append(f"<li>{_e(item.get('title') or item.get('task_id'))}"
+                             f": {_e(reasons)}</li>")
+            parts.append("</ul>")
     if ov.get("status") == "waiting":
         parts.append("<p>待機中（実行中・着手可能なタスクはありません）</p>")
     if ov.get("warning_count"):
@@ -105,7 +125,22 @@ def render_html(dashboard: dict, title: str = "一覧画面") -> str:
             + (f"（証拠{n['evidence_count']}件）" if n["evidence_count"] else "")
             + "</li>"
         )
-    parts.append("</ul><h3>稼働ループ</h3><ul>")
+    parts.append("</ul>")
+    if ov.get("unverified_night_result_count"):
+        parts.append(
+            f"<h4>参考情報（検証済みの証拠が足りず、成果に数えません）"
+            f"{ov['unverified_night_result_count']}件</h4><ul>")
+        for n in ov["unverified_night_results"]:
+            parts.append(f"<li>【{_e(n['domain'])}】{_e(n['title'])}"
+                         f"（不足: {_e('、'.join(n.get('missing') or []))}）</li>")
+        parts.append("</ul>")
+    if ov.get("earlier_results"):
+        parts.append("<h4>過去の有効成果（今回の対象時間帯の成果には数えません）</h4><ul>")
+        for n in ov["earlier_results"]:
+            parts.append(f"<li>{_e(n.get('title', ''))}"
+                         f"（検証 {_e(n.get('verified_at', ''))}）</li>")
+        parts.append("</ul>")
+    parts.append("<h3>稼働ループ</h3><ul>")
     for loop in ov["running_loops"]:
         parts.append(
             f"<li>【{_e(loop['domain_label'])}】{_e(loop['title'] or loop['loop_id'])}"
@@ -127,7 +162,10 @@ def render_html(dashboard: dict, title: str = "一覧画面") -> str:
             parts.append(' <span class="disabled">停止中</span>')
         parts.append(
             f" 完了{tc['done']}／実行中{tc['running']}／着手可能{tc['ready']}"
-            f"／失敗{tc['failed']}</summary>"
+            f"／失敗{tc['failed']}"
+            + (f"／照合待ち{tab['done_unverified']}" if tab.get("done_unverified")
+               else "")
+            + "</summary>"
         )
         if tab["kpi"]:
             parts.append("<table>")

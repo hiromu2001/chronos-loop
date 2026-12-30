@@ -9,11 +9,15 @@ from .extractor import (ExtractionRefused, ExtractionResult, extract_clean,
 from .package import (PackageResult, PublishRefused, TestSuiteResult,
                       aggregate_test_results, build_public_package,
                       publish, publish_gate)
-from .scanner import (Finding, PublishConfig, ScanReport, scan_text,
-                      scan_tree)
+from .scanner import (CommitInfo, Finding, PublishConfig, ScanReport,
+                      is_noreply_identity, read_git_history,
+                      scan_commit_metadata, scan_git_history,
+                      scan_signing_identity, scan_text, scan_tree)
 
 __all__ = [
-    "ExtractionRefused", "ExtractionResult", "Finding", "PackageResult",
+    "CommitInfo", "ExtractionRefused", "ExtractionResult", "Finding",
+    "PackageResult", "is_noreply_identity", "read_git_history",
+    "scan_commit_metadata", "scan_git_history", "scan_signing_identity",
     "PublishConfig", "PublishRefused", "ScanReport", "TestSuiteResult",
     "aggregate_test_results", "build_public_package", "extract_clean",
     "publish", "publish_gate", "rollback_extraction", "scan_text",
