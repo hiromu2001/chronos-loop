@@ -320,14 +320,28 @@ class StageWorkflow:
     # --- 結果・監査 --------------------------------------------------------
     def _result(self, *, status: str, reason_code: str, role: str,
                 desired_target: str | None, actual_target: str | None,
-                job_id: str, stage_id: str, answer: str = "",
+                job_id: str, stage_id: str, answer: str | None = None,
+                answer_ref: str = "",
                 request: dict | None = None, attempts: list | None = None,
                 on_unavailable: str = "",
                 handoff: dict | None = None) -> dict:
+        """工程結果を作る。返却値の契約 (answer / answer_available / answer_ref):
+
+        * ``answer``: この戻り値で本文が取得できるときだけ文字列。取得できない
+          (再利用・未完了・保留) ときは空文字ではなく ``None``。
+        * ``answer_available``: ``answer`` が取得できるか (``answer is not None``)。
+          本文が本当に空文字だった場合 (True + "") と再取得不可 (False + None) を
+          区別するための明示フラグ。
+        * ``answer_ref``: 非機密な参照ID (完了記録ID ``cmp-<job>-<role>-<連番>``
+          など)。本文・本文由来の値 (ハッシュ等) は含めない。完了していない
+          結果では空文字。
+        """
         result = {
             "status": status, "reason_code": reason_code, "role": role,
             "desired_target": desired_target, "actual_target": actual_target,
-            "answer": answer, "request": request, "revision": self.revision,
+            "answer": answer, "answer_available": answer is not None,
+            "answer_ref": str(answer_ref or ""),
+            "request": request, "revision": self.revision,
             "job_id": job_id, "stage_id": stage_id,
             "attempts": list(attempts or []),
             "on_unavailable": on_unavailable,
@@ -429,8 +443,12 @@ class StageWorkflow:
     def _record_stage_done(self, job_id: str, role: str, actual: str, *,
                            input_digest: str = "", diff_id: str = "",
                            model: str = "", connection: str = "",
-                           start: dict | None = None) -> bool:
+                           start: dict | None = None,
+                           out: dict | None = None) -> bool:
         """工程の完了証拠と実担当を同じ排他更新で保存する (P0-05 / C-3)。
+
+        ``out`` が渡されたとき、完了にできた場合だけ ``out["completion_id"]``
+        (非機密な完了記録ID) を入れる。
 
         ``start`` (開始時に固定した親完了ID・設定版・VM世代) が現在の正本と
         食い違う場合 (開始後に上流が再発行された遅延結果) は、完了にも実担当にも
@@ -482,6 +500,8 @@ class StageWorkflow:
                         rec["state"] = "superseded"
             data["seq"] = int(data.get("seq") or 0) + 1
             completion_id = f"cmp-{job_id}-{role}-{data['seq']}"
+            if out is not None:
+                out["completion_id"] = completion_id
             job_stages[str(role)] = {
                 "completion_id": completion_id,
                 "actual_target": str(actual),
@@ -1392,12 +1412,15 @@ class StageWorkflow:
                  on_unavailable: str, reason_code: str = "",
                  input_digest: str = "", diff_id: str = "",
                  start: dict | None = None) -> dict:
+        answer_ref = f"ans-{job_id}-{stage_id}"
         if role in CORE_ROLES:
             # 実担当と完了記録は同じ排他更新で保存する。開始時の親工程と
             # 現在の正本が食い違う遅延結果は完了にしない (C-3)。
+            done: dict = {}
             recorded = self._record_stage_done(
                 job_id, role, actual, input_digest=input_digest,
-                diff_id=diff_id, start=start)
+                diff_id=diff_id, start=start, out=done)
+            answer_ref = str(done.get("completion_id") or answer_ref)
             if not recorded:
                 return self._result(
                     status="held", reason_code="stale_parent_late_result",
@@ -1409,8 +1432,8 @@ class StageWorkflow:
         return self._result(
             status="ok", reason_code=reason_code, role=role,
             desired_target=desired, actual_target=actual, job_id=job_id,
-            stage_id=stage_id, answer=answer, attempts=attempts,
-            on_unavailable=on_unavailable)
+            stage_id=stage_id, answer=answer, answer_ref=answer_ref,
+            attempts=attempts, on_unavailable=on_unavailable)
 
     # --- ホスト結果の受領 --------------------------------------------------
     def resume_host_result(self, request_id: str, answer: str, *,
@@ -1420,10 +1443,17 @@ class StageWorkflow:
         """Muse の結果を受け取る。再開は外部実行を一切しない (記録の更新だけ)。
 
         pending → completed を排他的な条件付き更新で行う。空回答・別の利用者・
-        旧VM世代・旧設定版・期限切れ・別工程・古い入力は拒否し、消費しない。"""
+        旧VM世代・旧設定版・期限切れ・別工程・古い入力は拒否し、消費しない。
+
+        返却値の契約: 回答本文はこの戻り値の ``answer`` で受け取る
+        (``answer_available=True``、``answer_ref`` は完了記録ID)。ここで受け取らな
+        かった本文は、後の ``run_pipeline`` の再利用結果からは再取得できない
+        (``answer=None``)。監査ログ・完了記録に本文は残さない。"""
         request_id = str(request_id)
         now = float(self._now_fn())
         text = answer if isinstance(answer, str) else ""
+
+        completion_ref: dict = {}
 
         def receive(data):
             requests = data.setdefault("requests", {})
@@ -1486,8 +1516,10 @@ class StageWorkflow:
                 for later in CORE_ROLES[idx + 1:]:
                     job_stages.pop(later, None)
             data["seq"] = int(data.get("seq") or 0) + 1
+            completion_ref["id"] = (
+                f"cmp-{rec['job_id']}-{rec['role']}-{data['seq']}")
             job_stages[rec["role"]] = {
-                    "completion_id": f"cmp-{rec['job_id']}-{rec['role']}-{data['seq']}",
+                    "completion_id": completion_ref["id"],
                     "actual_target": MUSE_TARGET,
                     "model": "",
                     "connection": "",
@@ -1527,7 +1559,9 @@ class StageWorkflow:
             status="ok", reason_code="", role=role,
             desired_target=record["desired_target"],
             actual_target=MUSE_TARGET, job_id=rec_job, stage_id=rec_stage,
-            answer=str(answer))
+            answer=str(answer),
+            answer_ref=str(completion_ref.get("id")
+                           or f"ans-{rec_job}-{rec_stage}"))
 
     # --- 3工程パイプライン -------------------------------------------------
     def _reusable_completed_stage(self, job_id: str, role: str, prompt: str,
@@ -1577,6 +1611,24 @@ class StageWorkflow:
 
     def run_pipeline(self, prompts: dict, job_id: str,
                      diff_id: str = "") -> dict:
+        """3工程 (design → implementation → review) を順に進める。
+
+        返却値の契約 (回答本文の受け取り):
+
+        * 回答本文は、resume 時 (``resume_host_result`` の戻り値) または新規実行
+          完了時に受け取る。新規実行で最終工程まで完了した場合は、最上位の
+          ``answer`` に本文、``answer_available=True``。
+        * 完了済み工程の再利用 (``reason_code="reused_completed"``) では本文を
+          再取得できない。その工程と、最終工程が再利用の最上位は
+          ``answer=None``、``answer_available=False`` で、``answer_ref`` に
+          非機密な参照ID (完了記録ID) を返す。空文字 ``""`` は「本文が本当に
+          空だった」場合にだけ使い、再取得不可とは区別する。再利用でも実LLMへ
+          再送しない。
+        * 監査ログ・完了記録に回答本文は残さない。``answer_ref`` は
+          job_id・工程・連番から作る識別子で、本文や本文のハッシュを含まない。
+        * 未完了 (held 等) の最上位は ``answer=None``、``answer_available=False``、
+          ``answer_ref=""``。
+        """
         stages: dict[str, dict] = {}
         status, reason_code = "ok", ""
         job_id = str(job_id)
@@ -1604,7 +1656,11 @@ class StageWorkflow:
                         role=role,
                         desired_target=str(reused.get("actual_target") or ""),
                         actual_target=str(reused.get("actual_target") or ""),
-                        job_id=job_id, stage_id=role)
+                        job_id=job_id, stage_id=role,
+                        # 完了済み再利用: 本文は保存していないため取得不可。
+                        answer=None,
+                        answer_ref=str(reused.get("completion_id")
+                                       or f"cmp-{job_id}-{role}"))
                     continue
             result = self.run_stage(
                 role, str(prompt), job_id=job_id, stage_id=role,
@@ -1617,12 +1673,15 @@ class StageWorkflow:
                 status, reason_code = result["status"], result["reason_code"]
                 break
             prior_reexecuted = True
+        final = stages.get(CORE_ROLES[-1]) if status == "ok" else None
+        final = final or {}
+        answer = final.get("answer")
         return {
             "status": status, "reason_code": reason_code,
             "job_id": job_id, "revision": self.revision,
             "stages": stages, "results": list(stages.values()),
-            "answer": stages[CORE_ROLES[-1]]["answer"]
-                      if status == "ok" and CORE_ROLES[-1] in stages else "",
+            "answer": answer, "answer_available": answer is not None,
+            "answer_ref": str(final.get("answer_ref") or ""),
         }
 
 

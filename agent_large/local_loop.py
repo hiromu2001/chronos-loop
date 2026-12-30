@@ -234,6 +234,15 @@ def _validate_goals(raw: Any) -> list[dict]:
                         not isinstance(folds, list) or not folds
                         or len(set(map(str, folds))) != len(folds)):
                     raise LocalLoopError("expected_fold_ids は重複のない配列であること", 2)
+            if handler == "user_review" and "question" in step:
+                # C4: 省略時だけ既定文言で動く。明示された値は、全工程の
+                # 計画・実行より前に「空白だけでない文字列」か検査する。
+                question = step["question"]
+                if not isinstance(question, str) or not question.strip():
+                    raise LocalLoopError(
+                        f"step {goal_id}:{step_id} の question は空白だけでない"
+                        "文字列であること（既定の質問を使うなら question を"
+                        "省略してください）", 2)
             step_ids.append(step_id)
     return goals
 
@@ -701,8 +710,14 @@ def status(root: str | Path) -> tuple[dict, int]:
         {"task_id": tid, "reasons": inspected["reconcile_reasons"][tid]}
         for tid in needs_reconcile_tasks
     ]
-    waiting = [t for t in tasks
-               if t["state"] in ("blocked-gate", "blocked-user-fact")]
+    # 現在要求中の要判断だけを数える。廃止・保留・置換済みの確認依頼は
+    # 台帳に残したまま、別枠（review_requests / non_current_requests）で示す。
+    effective = _resolve_effective(
+        plans, inspected["by_id"], inspected["reconcile_reasons"],
+        inspected["legacy_unverified_ids"])
+    classified = _classify_requests(tasks, plans, effective)
+    waiting = [t for t, _ in classified["current"]]
+    request_counts, non_current_requests = _request_summary(classified)
     done_times = [t["updated_at"] for t in tasks if t["state"] == "done"]
     confirmed_times = [e["updated_at"] for e in snap["effects"]
                        if e["status"] == "confirmed"]
@@ -747,8 +762,12 @@ def status(root: str | Path) -> tuple[dict, int]:
         "done": by_state.get("done", 0),
         "waiting_for_user": len(waiting),
         "waiting_breakdown": {
-            "blocked-gate": by_state.get("blocked-gate", 0),
-            "blocked-user-fact": by_state.get("blocked-user-fact", 0)},
+            "blocked-gate": sum(1 for t in waiting
+                                if t["state"] == "blocked-gate"),
+            "blocked-user-fact": sum(1 for t in waiting
+                                     if t["state"] == "blocked-user-fact")},
+        "review_requests": request_counts,
+        "non_current_requests": non_current_requests,
         "needs_reconcile": len(needs_reconcile_tasks),
         "needs_reconcile_tasks": needs_reconcile_tasks,
         "needs_reconcile_details": needs_reconcile_details,
@@ -791,8 +810,77 @@ def _safe_segment(text: str) -> str:
     return "".join(c if c.isalnum() or c in "._-" else "_" for c in text) or "_"
 
 
+DEFAULT_REVIEW_QUESTION = "比較結果を確認して次の進め方を決めてください"
+_WAITING_STATES = ("blocked-gate", "blocked-user-fact")
+
+
+def _normalize_fold_ids(ids: Any) -> Any:
+    """期待fold集合を順序に依存しない形へ正規化する（C3）。
+
+    expected_fold_ids は検査上「集合」として扱われる。識別（spec_hash）も
+    同じ扱いにするため、文字列化して整列した配列にする。None はそのまま。
+    """
+    if isinstance(ids, list):
+        return sorted(map(str, ids))
+    return ids
+
+
+def _plan_spec(step: Mapping, *, fold_ids: Any = "__normalized__") -> dict:
+    if fold_ids == "__normalized__":
+        fold_ids = _normalize_fold_ids(step.get("expected_fold_ids"))
+    return {"handler": step["handler"], "expected_fold_ids": fold_ids,
+            "aggregation": "mean_of_fold_scores"}
+
+
+_MAX_PERMUTATION_PROOF = 7
+
+
+def _legacy_spec_equivalent(plan: dict, legacy_hash: Any,
+                            artifact_fold_ids: list | None) -> bool:
+    """旧版（配列順を保持していた）の spec_hash が、同じ期待集合の並べ替えだけで
+    作られたことを、保存された証拠との集合一致で証明できるか（C3）。
+
+    ハッシュ不一致を無条件に受け入れない。次の全てを満たすときだけ真:
+      1. 現在の期待集合が、成果物（検証済みの比較結果）の fold 集合と一致する。
+      2. 現在の期待集合の何らかの並べ順から、旧 spec_hash を再計算で再現できる。
+         （handler・aggregation など他の仕様が変わっていれば再現できない）
+    要素の追加・削除・置換は、並べ替えでは旧ハッシュを再現できず偽になる。
+    """
+    expected = plan["step"].get("expected_fold_ids")
+    if not isinstance(expected, list) or not expected \
+            or not isinstance(legacy_hash, str) or not legacy_hash \
+            or not artifact_fold_ids:
+        return False
+    if set(map(str, expected)) != set(map(str, artifact_fold_ids)):
+        return False
+    from itertools import permutations
+    orders: list[list] = []
+    if len(expected) <= _MAX_PERMUTATION_PROOF:
+        orders = [list(o) for o in permutations(expected)]
+    else:  # 要素が多い場合は、保存証拠に現れる自然な並びだけを試す
+        by_artifact = list(artifact_fold_ids)
+        orders = [list(expected), list(reversed(expected)), by_artifact,
+                  list(reversed(by_artifact)), sorted(expected, key=str)]
+    return any(
+        contract_spec_hash(_plan_spec(plan["step"], fold_ids=o)) == legacy_hash
+        for o in orders)
+
+
+def _review_question(step: Mapping) -> str:
+    return step["question"] if "question" in step else DEFAULT_REVIEW_QUESTION
+
+
+def _digest12(parts: list[str]) -> str:
+    return hashlib.sha256("\n".join(sorted(parts)).encode("utf-8")).hexdigest()[:12]
+
+
 def _plans(root: Path, goals: list[dict]) -> list[dict]:
-    """2段階計画作成: まず各工程のタスクIDを確定し、次に依存と確認依頼を解決する。"""
+    """2段階計画作成: まず各工程のタスクIDを確定し、次に依存と確認依頼を解決する。
+
+    確認依頼（user_review）は親ごとではなく「工程ごとに1件」（C2）。
+    各 plan の ``reviews`` に、その plan を親に持つ確認工程の spec を入れる。
+    spec は全親（fan-in）の plan を持ち、同じ辞書を全親が共有する。
+    """
     plans: list[dict] = []
     for goal in goals:
         domain = canonical_domain_id(str(goal["domain"]))
@@ -804,16 +892,14 @@ def _plans(root: Path, goals: list[dict]) -> list[dict]:
             if step["handler"] != "experiment_compare":
                 continue
             data, version, error = _read_experiment(root, step)
-            spec = {"handler": step["handler"],
-                    "expected_fold_ids": step.get("expected_fold_ids"),
-                    "aggregation": "mean_of_fold_scores"}
             plan = {
                 "goal": goal, "step": step, "domain": domain,
                 "data": data, "input_version": version, "error": error,
-                "spec_hash": contract_spec_hash(spec),
+                "spec_hash": contract_spec_hash(_plan_spec(step)),
                 "task_id": f"{goal['goal_id']}:{step['step_id']}:{version[:12]}",
                 "dep_steps": list(step.get("depends_on", [])),
                 "dep_task_ids": [],
+                "reviews": [],
                 "review_steps": [],
                 "review_step": None,
                 "review_task_id": None,
@@ -821,21 +907,32 @@ def _plans(root: Path, goals: list[dict]) -> list[dict]:
             }
             goal_plans_by_step[step["step_id"]] = plan
             goal_plans.append(plan)
-        # Pass 2: 親工程のタスクIDで依存を解決し、全 user_review をひも付ける
+        # Pass 2: 確認工程ごとに全親の集合を解決する
         review_by_step: dict[str, tuple[dict, str]] = {}
         for step in goal["steps"]:
             if step["handler"] != "user_review":
                 continue
-            deps = list(step.get("depends_on", []))
-            for dep in deps:
+            parents: list[dict] = []
+            for dep in step.get("depends_on", []):
                 parent = goal_plans_by_step.get(dep)
-                if parent is None:
-                    continue
+                if parent is not None and parent not in parents:
+                    parents.append(parent)
+            if not parents:
+                continue
+            parent_ids = [p["task_id"] for p in parents]
+            review_id = (
+                f"{goal['goal_id']}:{step['step_id']}:"
+                f"{parents[0]['input_version'][:12]}" if len(parents) == 1
+                else f"{goal['goal_id']}:{step['step_id']}:{_digest12(parent_ids)}")
+            spec = {"goal": goal, "step": step, "domain": domain,
+                    "goal_id": goal["goal_id"], "step_id": step["step_id"],
+                    "question": _review_question(step),
+                    "parents": parents, "parent_task_ids": parent_ids,
+                    "review_id": review_id}
+            review_by_step[step["step_id"]] = (step, review_id)
+            for parent in parents:
+                parent["reviews"].append(spec)
                 parent["review_steps"].append(step)
-                review_id = (
-                    f"{goal['goal_id']}:{step['step_id']}:"
-                    f"{parent['input_version'][:12]}")
-                review_by_step[step["step_id"]] = (step, review_id)
         for plan in goal_plans:
             resolved_deps: list[str] = []
             for dep in plan["dep_steps"]:
@@ -847,14 +944,21 @@ def _plans(root: Path, goals: list[dict]) -> list[dict]:
                     resolved_deps.append(
                         f"{goal['goal_id']}:{dep}:{plan['input_version'][:12]}")
             plan["dep_task_ids"] = resolved_deps
-            if plan["review_steps"]:
-                first_review = plan["review_steps"][0]
-                plan["review_step"] = first_review
-                plan["review_task_id"] = (
-                    f"{goal['goal_id']}:{first_review['step_id']}:"
-                    f"{plan['input_version'][:12]}")
+            if plan["reviews"]:
+                first = plan["reviews"][0]
+                plan["review_step"] = first["step"]
+                plan["review_task_id"] = first["review_id"]
             plans.append(plan)
     return plans
+
+
+def _review_specs(plans: list[dict]) -> dict[tuple[str, str], dict]:
+    """現在の目標設定にある確認工程 spec を (goal_id, step_id) で引く。"""
+    specs: dict[tuple[str, str], dict] = {}
+    for plan in plans:
+        for spec in plan.get("reviews", []):
+            specs[(spec["goal_id"], spec["step_id"])] = spec
+    return specs
 
 
 def _pin_spec(root: Path, plan: dict) -> dict:
@@ -938,6 +1042,7 @@ def _check_verification_record(
     root: Path, plan: dict, comparison_path: Path, verification_path: Path,
     ev, *, expected_run_id: str | None = None,
     expected_attempt_no: int | None = None,
+    artifact_fold_ids: list | None = None,
 ) -> str:
     """('valid'|'verification_missing'|'verification_invalid') を返す。"""
     artifacts_root = _paths(root)["artifacts"].resolve()
@@ -963,7 +1068,11 @@ def _check_verification_record(
         return "verification_invalid"
     if rec.get("input_version") != plan["input_version"]:
         return "verification_invalid"
-    if rec.get("spec_hash") != plan["spec_hash"]:
+    if rec.get("spec_hash") != plan["spec_hash"] and not _legacy_spec_equivalent(
+            plan, rec.get("spec_hash"), artifact_fold_ids):
+        # 旧版は expected_fold_ids を並び順のまま識別していた。並べ替えだけの
+        # 差は、保存証拠（成果物のfold集合）との集合一致と旧ハッシュの再現で
+        # 証明できる場合に限り同値とみなす (C3)。
         return "verification_invalid"
     expected_artifact_ref = str(comparison_path.relative_to(root))
     if rec.get("artifact_ref") != expected_artifact_ref:
@@ -1020,7 +1129,9 @@ def _artifact_state(root: Path, plan: dict, *,
         if require_verification:
             vstate = _check_verification_record(
                 root, plan, comparison_path, verification_path, ev,
-                expected_run_id=run_id, expected_attempt_no=attempt_no)
+                expected_run_id=run_id, expected_attempt_no=attempt_no,
+                artifact_fold_ids=[f.get("id") for f in actual.get("folds", [])
+                                   if isinstance(f, dict)])
             if vstate != "valid":
                 return vstate, None
         summary = {
@@ -1202,25 +1313,92 @@ def _inspect_runtime_state(root: Path, plans: list[dict], snap: dict) -> dict:
     }
 
 
+def _dependency_problem(dep_id: str, by_id: dict[str, dict],
+                        reconcile_reasons: dict[str, list[str]],
+                        legacy_unverified_ids: set[str],
+                        plans_by_task_id: dict[str, dict] | None,
+                        _seen: frozenset = frozenset()) -> str | None:
+    """依存先1件（比較工程または確認依頼）が「現在有効」でない理由。
+
+    実行側・dry-run・status・朝報・ダッシュボードが共通で使う、唯一の
+    有効性判定（C1）。自身の完了・検証に加え、祖先すべてを再帰的に確認する。
+    戻り値は「依存工程 X {戻り値}」の形で使う文末（有効なら None）。
+    """
+    if dep_id in _seen:
+        return "が循環依存です"
+    seen = _seen | {dep_id}
+    dep_plan = (plans_by_task_id or {}).get(dep_id)
+    if dep_plan is not None and dep_plan["error"]:
+        return "の入力が不正です"
+    dep_task = by_id.get(dep_id)
+    if dep_task is None or dep_task["state"] != "done":
+        return "が未完了です"
+    if dep_id in legacy_unverified_ids or dep_task.get("legacy_unverified"):
+        return "が旧版未再検証です"
+    if dep_id in reconcile_reasons:
+        return "が照合待ちです"
+    if dep_plan is not None:
+        parents = list(zip(dep_plan.get("dep_steps", []),
+                           dep_plan.get("dep_task_ids", [])))
+    else:  # 確認依頼: 台帳に記録された全親
+        parents = [((plans_by_task_id or {}).get(pid, {}).get("step", {})
+                    .get("step_id", pid), pid)
+                   for pid in dep_task.get("depends_on", [])]
+    for parent_step, parent_id in parents:
+        inner = _dependency_problem(
+            parent_id, by_id, reconcile_reasons, legacy_unverified_ids,
+            plans_by_task_id, seen)
+        if inner:
+            return f"の現在の親が無効です（依存工程 {parent_step} {inner}）"
+    return None
+
+
 def _dependency_blocker(plan: dict, by_id: dict[str, dict],
                         reconcile_reasons: dict[str, list[str]],
                         legacy_unverified_ids: set[str],
                         plans_by_task_id: dict[str, dict] | None = None
                         ) -> str | None:
-    """依存工程が今回の入力で完了・検証済みでなければ理由を返す。"""
+    """依存工程（祖先すべてを含む）が現在有効でなければ理由を返す。"""
     for dep_step, dep_id in zip(plan.get("dep_steps", []),
                                 plan.get("dep_task_ids", [])):
-        if plans_by_task_id and dep_id in plans_by_task_id \
-                and plans_by_task_id[dep_id]["error"]:
-            return f"依存工程 {dep_step} の入力が不正です"
-        dep_task = by_id.get(dep_id)
-        if dep_task is None or dep_task["state"] != "done":
-            return f"依存工程 {dep_step} が未完了です"
-        if dep_id in legacy_unverified_ids or dep_task.get("legacy_unverified"):
-            return f"依存工程 {dep_step} が旧版未再検証です"
-        if dep_id in reconcile_reasons:
-            return f"依存工程 {dep_step} が照合待ちです"
+        problem = _dependency_problem(
+            dep_id, by_id, reconcile_reasons, legacy_unverified_ids,
+            plans_by_task_id)
+        if problem:
+            return f"依存工程 {dep_step} {problem}"
     return None
+
+
+def _plan_current_reason(plan: dict, by_id: dict[str, dict],
+                         reconcile_reasons: dict[str, list[str]],
+                         legacy_unverified_ids: set[str],
+                         plans_by_task_id: dict[str, dict]) -> str | None:
+    """この工程の完了結果が「現在の成果」でない理由（現在の成果なら None）。"""
+    task_id = plan["task_id"]
+    task = by_id.get(task_id)
+    if plan["error"]:
+        return f"入力が不正です: {plan['error']}"
+    if task is None or task["state"] != "done":
+        return "未完了です"
+    if task_id in legacy_unverified_ids or task.get("legacy_unverified"):
+        return "旧版未再検証です"
+    if task_id in reconcile_reasons:
+        return "照合待ちです: " + " / ".join(reconcile_reasons[task_id])
+    return _dependency_blocker(plan, by_id, reconcile_reasons,
+                               legacy_unverified_ids, plans_by_task_id)
+
+
+def _resolve_effective(plans: list[dict], by_id: dict[str, dict],
+                       reconcile_reasons: dict[str, list[str]],
+                       legacy_unverified_ids: set[str]) -> dict[str, dict]:
+    """全工程の「現在有効か」を1か所で解決する（C1/C2/C5の共通土台）。"""
+    pbt = {p["task_id"]: p for p in plans}
+    out: dict[str, dict] = {}
+    for plan in plans:
+        reason = _plan_current_reason(
+            plan, by_id, reconcile_reasons, legacy_unverified_ids, pbt)
+        out[plan["task_id"]] = {"current": reason is None, "reason": reason}
+    return out
 
 
 def _was_auto_superseded(ledger: Ledger, task_id: str) -> bool:
@@ -1236,38 +1414,143 @@ def _was_auto_superseded(ledger: Ledger, task_id: str) -> bool:
     return False
 
 
-def _ensure_single_review(ledger: Ledger, plan: dict, review_step: dict,
-                          summary: dict) -> str:
-    goal = plan["goal"]
-    step_id = review_step["step_id"]
-    question = review_step.get(
-        "question", "比較結果を確認して次の進め方を決めてください")
-    base_review_id = (
-        f"{goal['goal_id']}:{step_id}:{plan['input_version'][:12]}")
+def _is_step_review(task: Mapping) -> bool:
+    """目標設定の user_review 工程から作られた依頼か（手動作成と区別する）。"""
+    payload = task.get("payload") or {}
+    if payload.get("origin") == "goals_step":
+        return True
+    if "origin" in payload:
+        return False
+    return payload.get("handler") == "user_review" \
+        and bool(payload.get("goal_id")) and bool(payload.get("step_id"))
+
+
+def _request_matches(task: Mapping, spec: Mapping) -> bool:
+    """依頼が、現在の確認工程（質問と親集合）と同一内容か。"""
+    return (task["payload"].get("question") == spec["question"]
+            and sorted(task.get("depends_on") or [])
+            == sorted(spec["parent_task_ids"]))
+
+
+def _parents_not_current(spec: Mapping, effective: Mapping[str, dict]
+                         ) -> str | None:
+    for parent in spec["parents"]:
+        eff = effective.get(parent["task_id"])
+        if eff is None or not eff["current"]:
+            return (f"親工程 {parent['step']['step_id']} が現在有効では"
+                    f"ありません（{(eff or {}).get('reason') or '不明'}）")
+    return None
+
+
+def _classify_requests(tasks: list[dict], plans: list[dict],
+                       effective: Mapping[str, dict]) -> dict:
+    """要判断の依頼を「現在要求中」と、そうでないものに分ける（C2/C5）。
+
+    台帳は変更しない（履歴・回答は消さない）。分類は目標設定と現在の親の
+    有効性から毎回導く。read-only の status と run で同じ結果になる。
+      current    : 現在聞くべき依頼（手動作成の独立依頼を含む）
+      suspended  : 工程は現行だが、いずれかの親が今は有効でない
+      superseded : 質問・親集合・入力版が変わり、別の依頼に置き換わった
+      retired    : 目標設定から確認工程が外れた（履歴として残る。再追加で復帰）
+    """
+    specs = _review_specs(plans)
+    out: dict[str, list] = {"current": [], "suspended": [],
+                            "superseded": [], "retired": []}
+    for t in tasks:
+        waiting = t["state"] in _WAITING_STATES
+        if not _is_step_review(t):
+            if waiting:
+                out["current"].append((t, ""))
+            continue
+        payload = t["payload"]
+        spec = specs.get((payload.get("goal_id"), payload.get("step_id")))
+        if spec is None:
+            out["retired"].append((t, "目標設定から確認工程が外れています"))
+            continue
+        if not waiting:
+            continue
+        if not _request_matches(t, spec):
+            out["superseded"].append(
+                (t, "質問・親・入力版が変わり、別の依頼に置き換わっています"))
+            continue
+        reason = _parents_not_current(spec, effective)
+        if reason:
+            out["suspended"].append((t, reason))
+        else:
+            out["current"].append((t, ""))
+    return out
+
+
+def _request_summary(classified: dict) -> tuple[dict, list[dict]]:
+    """status / ダッシュボード用の件数と一覧。"""
+    non_current = []
+    for kind in ("suspended", "superseded", "retired"):
+        for t, reason in classified[kind]:
+            non_current.append({
+                "task_id": t["task_id"], "status": kind,
+                "state": t["state"], "answered": t["state"] == "done",
+                "title": t["title"],
+                "question": t["payload"].get("question", ""),
+                "reason": reason})
+    counts = {
+        "current": len(classified["current"]),
+        "suspended": len(classified["suspended"]),
+        "superseded": len(classified["superseded"]),
+        "retired": len(classified["retired"]),
+        "retired_unanswered": sum(
+            1 for t, _ in classified["retired"]
+            if t["state"] in _WAITING_STATES),
+    }
+    return counts, non_current
+
+
+def _ensure_single_review(ledger: Ledger, spec: dict,
+                          experiment_ids: list[str]) -> str:
+    goal = spec["goal"]
+    step_id = spec["step_id"]
+    question = spec["question"]
+    parents = spec["parents"]
+    parent_ids = list(spec["parent_task_ids"])
     qhash = hashlib.sha256(question.encode("utf-8")).hexdigest()[:8]
-    review_id = base_review_id
-    existing = ledger.find_task(base_review_id)
-    if existing is not None and existing["payload"].get("question") != question:
-        # 質問文が変わった場合は、回答済み・保留中にかかわらず旧回答を流用しない。
-        review_id = f"{base_review_id}:{qhash}"
-        existing = ledger.find_task(review_id)
+    phash = _digest12(parent_ids)[:8]
+    base_review_id = spec["review_id"]
+    # 質問・親集合のどちらかが変わった場合は、回答済み・保留中にかかわらず
+    # 旧回答を流用せず別の依頼にする。同一内容なら同じ依頼（重複発行しない）。
+    review_id, existing = base_review_id, None
+    for candidate in (base_review_id, f"{base_review_id}:{qhash}",
+                      f"{base_review_id}:{qhash}:{phash}"):
+        found = ledger.find_task(candidate)
+        if found is None or _request_matches(found, spec):
+            review_id, existing = candidate, found
+            break
 
     if existing is None:
+        parent_rows = [{"step_id": p["step"]["step_id"],
+                        "task_id": p["task_id"],
+                        "input_version": p["input_version"]} for p in parents]
         ledger.create_task(
             review_id,
             f"{goal.get('title', goal['goal_id'])} の確認",
-            plan["domain"], state="blocked-user-fact",
-            depends_on=[plan["task_id"]],
+            spec["domain"], state="blocked-user-fact",
+            depends_on=parent_ids,
             payload={"goal_id": goal["goal_id"],
                      "step_id": step_id,
                      "handler": "user_review",
-                     "input_version": plan["input_version"],
+                     "origin": "goals_step",
+                     "input_version": (
+                         parents[0]["input_version"] if len(parents) == 1
+                         else hashlib.sha256("\n".join(sorted(
+                             p["input_version"] for p in parents)).encode()
+                         ).hexdigest()),
+                     "parents": parent_rows,
+                     "parent_task_ids": parent_ids,
                      "question": question,
                      "question_hash": qhash,
-                     "experiment_id": summary.get("experiment_id")})
+                     "experiment_id": experiment_ids[0] if experiment_ids
+                     else None,
+                     "experiment_ids": experiment_ids})
     elif existing["state"] == "held" \
-            and _was_auto_superseded(ledger, review_id) \
-            and existing["payload"].get("question") == question:
+            and _was_auto_superseded(ledger, review_id):
         # 入力が元の版へ戻り、同じ未回答の質問が自動保留されていた場合は復帰する。
         # (held -> ready -> blocked-user-fact の許可遷移を使用。回答済み done は開かない)
         ledger.transition(review_id, "ready",
@@ -1275,7 +1558,8 @@ def _ensure_single_review(ledger: Ledger, plan: dict, review_step: dict,
         ledger.transition(review_id, "blocked-user-fact",
                           payload={"superseded_by": ""})
 
-    # 古い入力版・別質問への未回答依頼だけを保留へ移す（回答済み done は触らない）。
+    # 古い入力版・別質問・別の親集合への未回答依頼だけを保留へ移す
+    # （回答済み done は触らない）。
     for task in ledger.list_tasks():
         payload = task["payload"]
         if task["task_id"] != review_id \
@@ -1287,17 +1571,50 @@ def _ensure_single_review(ledger: Ledger, plan: dict, review_step: dict,
     return review_id
 
 
-def _ensure_reviews(ledger: Ledger, plan: dict, summary: dict) -> list[str]:
-    review_steps = plan.get("review_steps") or (
-        [plan["review_step"]] if plan.get("review_step") else [])
-    return [_ensure_single_review(ledger, plan, rs, summary)
-            for rs in review_steps]
+def _ensure_reviews(ledger: Ledger, plan: dict, *,
+                    plans_by_task_id: dict[str, dict] | None = None,
+                    reconcile_reasons: dict[str, list[str]] | None = None
+                    ) -> list[str]:
+    """この工程を親に持つ確認工程のうち、全親が現在有効なものだけ依頼を作る。
+
+    呼び出し元は、この plan が現在有効（完了・検証済み・祖先も有効）であることを
+    確認済み。他の親は、実行側と同じ有効性判定で確認する（C2）。
+    """
+    pbt = plans_by_task_id or {plan["task_id"]: plan}
+    rr = reconcile_reasons or {}
+    all_tasks = {t["task_id"]: t for t in ledger.list_tasks()}
+    legacy_ids = {tid for tid, t in all_tasks.items()
+                  if t.get("legacy_unverified")}
+    ids: list[str] = []
+    for spec in plan.get("reviews", []):
+        if any(p["task_id"] != plan["task_id"] and _plan_current_reason(
+                p, all_tasks, rr, legacy_ids, pbt) is not None
+                for p in spec["parents"]):
+            continue
+        experiment_ids = [str((p["data"] or {}).get("experiment_id"))
+                          for p in spec["parents"] if p["data"]]
+        ids.append(_ensure_single_review(ledger, spec, experiment_ids))
+    return ids
 
 
-def _ensure_review(ledger: Ledger, plan: dict, summary: dict) -> str | None:
-    ids = _ensure_reviews(ledger, plan, summary)
-    return ids[0] if ids else None
+def _migrate_legacy_verification(root: Path, plan: dict, summary: dict) -> bool:
+    """旧spec_hashの検証票を、証明済みの場合だけ新しい識別へ書き換える（C3）。
 
+    呼び出し側は _artifact_state が valid（＝並べ替えだけの同値性を証明済み）
+    を返した後にだけ使う。移行前の値は migrated_from_spec_hash に残す。
+    """
+    path = root / summary.get("verification_ref", "")
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"),
+                         parse_constant=_reject_constant)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(rec, dict) or rec.get("spec_hash") == plan["spec_hash"]:
+        return False
+    rec["migrated_from_spec_hash"] = rec.get("spec_hash")
+    rec["spec_hash"] = plan["spec_hash"]
+    _atomic_write(path, _json_bytes(rec))
+    return True
 
 
 def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
@@ -1400,8 +1717,12 @@ def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
             except KernelError:
                 return base | {"outcome": "needs_reconcile", "executed": False,
                                "reason": "旧版で完了した成果物を再検証できません"}
-        review_ids = _ensure_reviews(ledger, plan, summary)
+        migrated = _migrate_legacy_verification(root, plan, summary)
+        review_ids = _ensure_reviews(
+            ledger, plan, plans_by_task_id=plans_by_task_id,
+            reconcile_reasons=reconcile_reasons)
         return base | {"outcome": "already_done", "executed": False,
+                       "migrated_spec_hash": migrated,
                        "review_task_id": review_ids[0] if review_ids else None,
                        "review_task_ids": review_ids,
                        "summary": summary}
@@ -1556,7 +1877,9 @@ def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
                            "run_id": run_id, "attempt_no": attempt_no,
                            "input_version": plan["input_version"],
                            "spec_hash": plan["spec_hash"]}])
-            review_ids = _ensure_reviews(ledger, plan, summary)
+            review_ids = _ensure_reviews(
+                ledger, plan, plans_by_task_id=plans_by_task_id,
+                reconcile_reasons=reconcile_reasons)
             return base | {"outcome": "done", "executed": executed,
                            "review_task_id": review_ids[0] if review_ids else None,
                            "review_task_ids": review_ids,
@@ -1603,8 +1926,18 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict,
     needs_reconcile_tasks = inspected["needs_reconcile_tasks"]
     verified_summaries = inspected["verified_summaries"]
     stale_dispatching_tasks = inspected["stale_dispatching_tasks"]
+    legacy_ids = inspected["legacy_unverified_ids"]
+    # 要判断は「現在要求中」だけを出す（C2/C5）。廃止・保留・置換済みの依頼は
+    # 台帳に残し、状態を分けて別欄に示す。
+    first_effective = _resolve_effective(
+        plans, by_id, reconcile_reasons, legacy_ids)
+    classified = _classify_requests(tasks, plans, first_effective)
+    non_current_ids = {t["task_id"] for kind in
+                       ("suspended", "superseded") for t, _ in classified[kind]}
+    request_counts, non_current_requests = _request_summary(classified)
     items = [TaskItem(t["task_id"], t["domain"] or "dev", t["title"],
-                      t["state"]) for t in tasks]
+                      "held" if t["task_id"] in non_current_ids else t["state"])
+             for t in tasks]
     approvals = [
         ApprovalCard(
             approval_id=f"task:{t['task_id']}",
@@ -1612,13 +1945,14 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict,
             payload={"task_id": t["task_id"], "state": t["state"],
                      "question": t["payload"].get("question", "")},
             risk=("要回答" if t["state"] == "blocked-user-fact" else "要承認"))
-        for t in tasks if t["state"] in ("blocked-gate", "blocked-user-fact")]
+        for t, _ in classified["current"]]
 
     # 夜間成果・報告: 今回の入力版に対応する検証済み成果だけを選ぶ (R01/R03/R04)。
     # updated_at の新旧ではなく、現在の plans に含まれ利用可能な成果だけを使う。
-    night_results = []
-    summaries = []
-    unreadable_results: list[str] = []
+    # さらに、実行側と同じ有効性判定（祖先すべて）で現在の親が無効な工程は
+    # 現行成果にせず、「以前の結果」として理由つきで別欄に示す (C1)。
+    candidates = []
+    unreadable: dict[str, str] = {}
     for plan in plans:
         task_id = plan["task_id"]
         task = by_id.get(task_id)
@@ -1638,9 +1972,29 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict,
             line = _summary_line(result)
         except (OSError, ValueError, KeyError, TypeError):
             # 成果物や数値型が壊れた場合も例外終了せず完了から除外する (R01)。
-            unreadable_results.append(
+            unreadable[task_id] = (
                 f"実験 {summary.get('experiment_id')} の成果物を読めません。"
                 "完了扱いにせず確認してください。")
+            continue
+        candidates.append((plan, task, summary, line))
+    effective = _resolve_effective(plans, by_id, reconcile_reasons, legacy_ids)
+    night_results = []
+    summaries = []
+    previous_results: list[dict] = []
+    unreadable_results = [text for tid, text in unreadable.items()
+                          if effective[tid]["current"]]
+    for plan, task, summary, line in candidates:
+        eff = effective[plan["task_id"]]
+        if not eff["current"]:
+            previous_results.append({
+                "task_id": plan["task_id"],
+                "domain": task["domain"] or "dev",
+                "title": f"実験 {summary.get('experiment_id')} の以前の結果",
+                "status": "not_current",
+                "reason": eff["reason"],
+                "artifact_ref": summary.get("artifact_ref"),
+                "note": "以前の版・当時の親で得た結果です。現在の親が無効なため"
+                        "現行成果ではありません。"})
             continue
         summaries.append((task, summary, line))
         night_results.append(NightResult(
@@ -1670,9 +2024,12 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict,
     dashboard["domain_labels"] = dict(cfg.labels)
     dashboard["needs_reconcile"] = len(needs_reconcile_tasks)
     dashboard["needs_reconcile_tasks"] = needs_reconcile_tasks
+    # 現行成果ではない過去の結果と、現在要求中でない確認依頼は別欄で示す。
+    dashboard["previous_results"] = previous_results
+    dashboard["review_requests"] = request_counts
+    dashboard["non_current_requests"] = non_current_requests
 
-    waiting = [t for t in tasks
-               if t["state"] in ("blocked-gate", "blocked-user-fact")]
+    waiting = [t for t, _ in classified["current"]]
     failed = [t for t in tasks if t["state"] == "failed"]
 
     def digest(kind: str) -> str:
@@ -1699,6 +2056,11 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict,
                           "外部への提出は0件です。", ""]
         else:
             lines += ["検証済みの成果はまだありません（未測定）。", ""]
+        if previous_results:
+            lines.append("現行成果ではない以前の結果（成果として扱いません）:")
+            for item in previous_results:
+                lines.append(f"- {item['title']}: {item['reason']}")
+            lines.append("")
         if waiting:
             lines.append("確認してほしいこと:")
             for t in waiting:
@@ -1707,6 +2069,16 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict,
             lines.append("")
         else:
             lines += ["要判断はありません。", ""]
+        parked = [n for n in non_current_requests
+                  if n["status"] in ("suspended", "retired")
+                  and n["state"] in _WAITING_STATES]
+        if parked:
+            lines.append(
+                f"現在は聞かない確認依頼: {len(parked)}件"
+                "（廃止または親が無効のため保留。履歴は台帳に残っています）")
+            for n in parked:
+                lines.append(f"- {n['task_id']}（{n['status']}）")
+            lines.append("")
         if failed:
             lines.append("失敗・入力不備:")
             for t in failed:
