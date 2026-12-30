@@ -7,6 +7,10 @@ import することはない。保留の解除は呼出元が tests 配下のフ
 """
 import unittest  # noqa: F401  (保留の解除は unittest 読込済みのプロセスに限る)
 
+from agent_large.airoute.execgate import trust_local_module
 from agent_large.safety import exthold as _exthold
 
 _exthold.lift_for_tests()
+# 子プロセスの模擬実行器 (tests 配下で定義) をローカル登録できるようにする。
+# ``import tests`` だけでは信頼登録されない (OPUS6-C7) ため、ここで明示する。
+trust_local_module("tests.")

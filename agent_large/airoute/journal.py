@@ -81,7 +81,7 @@ _UNAPPLIED_VERIFIERS: dict = {}
 def register_unapplied_verifier(name: str, fn) -> None:
     """未適用証拠の検証器を登録する。登録できるのは信頼済みの組み込み処理だけ
     (execgate の TRUSTED_LOCAL_MODULES。ローカル実行器の登録と同じ権限)。"""
-    from .execgate import _frame_trusted
+    from .execgate import _frame_trusted, require_trusted_local_fn
     try:
         trusted = _frame_trusted(sys._getframe(1))
     except Exception:  # pragma: no cover
@@ -92,6 +92,11 @@ def register_unapplied_verifier(name: str, fn) -> None:
         raise PermissionError("検証器の登録は信頼済みの組み込み処理だけ")
     if not name or not callable(fn):
         raise ValueError("検証器の名前と関数が必要")
+    # 登録する関数自身も、信頼済みモジュールの実ファイルで定義されたものだけ
+    # (ローカル実行器の登録 mark_local と同じ検査。信頼済みの呼出元が、外部の
+    # 関数・exec で作った関数・属性を差し込んだ呼出可能オブジェクトを渡して
+    # 検証器にする経路を塞ぐ。OPUS6-C9)。
+    require_trusted_local_fn(fn, depth=3)
     _UNAPPLIED_VERIFIERS[str(name)] = fn
 
 

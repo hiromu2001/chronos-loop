@@ -31,6 +31,7 @@ from ..bridge import (check_existence, missing_routes, one_way_replicate,
                       reconcile, snapshot)
 from ..observe.frontload import WaitingTask, generate_frontload
 from ..verify.shadow import ShadowCase, ShadowEvaluator
+from .baseline import _ro_uri
 from .refproc import run_candidate_isolated, run_reference_isolated
 
 LOCAL_TZ = dt.timezone(dt.timedelta(hours=9))
@@ -239,7 +240,7 @@ def _harness_aggregates(ops_root: Path) -> dict:
     agg: dict = {}
     obs = ops_root / "harness/runtime/observation.sqlite3"
     if obs.is_file():
-        con = sqlite3.connect(f"file:{obs}?mode=ro", uri=True)
+        con = sqlite3.connect(_ro_uri(obs), uri=True)
         try:
             agg["observations"] = con.execute(
                 "select count(*) from observations").fetchone()[0]
@@ -253,7 +254,7 @@ def _harness_aggregates(ops_root: Path) -> dict:
             con.close()
     roll = ops_root / "harness/runtime/rollout.sqlite3"
     if roll.is_file():
-        con = sqlite3.connect(f"file:{roll}?mode=ro", uri=True)
+        con = sqlite3.connect(_ro_uri(roll), uri=True)
         try:
             agg["shadow_events"] = con.execute(
                 "select count(*) from shadow_events").fetchone()[0]

@@ -128,20 +128,49 @@ def _caller_is_tests(depth: int = 2) -> bool:
     return frame_in_tests(frame) and "unittest" in sys.modules
 
 
+_RUNNER_PACKAGES = ("unittest", "pytest")
+
+
+def _runner_main_file(argv0: str) -> bool:
+    """``python -m unittest`` 等が起動した ``<runner>/__main__.py`` か。
+
+    ディレクトリ名が ``unittest`` などと同じだけの偽物を通さないため、実際に
+    読み込まれた標準 (または導入済み) の試験ランナーパッケージのファイルと
+    実パスで照合する。"""
+    if not argv0 or os.path.basename(argv0) != "__main__.py":
+        return False
+    here = _real(os.path.dirname(os.path.abspath(argv0)))
+    for name in _RUNNER_PACKAGES:
+        module = sys.modules.get(name)
+        mod_file = getattr(module, "__file__", None) if module else None
+        if mod_file and here == _real(os.path.dirname(mod_file)):
+            return True
+    return False
+
+
 def running_under_test_runner() -> bool:
     """このプロセスが試験ランナー (python -m unittest / pytest) として起動されたか。
 
     出荷される ``tests/__init__.py`` は、アプリと同一プロセスで ``import tests``
-    されただけでは保留を解かない (Astra第6回前監査 P1-1)。"""
-    argv0 = os.path.basename(str(sys.argv[0] if sys.argv else ""))
+    されただけでは信頼登録も保留の解除もしない (Astra第6回前監査 P1-1 /
+    OPUS6-C7)。判定は部分一致を使わない (OPUS6-C8): ``run_unittests.py`` や
+    ``unittest_app`` のようなアプリ名では真にならない。
+
+    - ``python -m unittest`` / ``python -m pytest``: ``__main__`` の起動モジュール名が
+      ``unittest.__main__`` / ``pytest.__main__`` (または ``unittest`` / ``pytest``)。
+    - ``pytest`` / ``py.test`` コマンド: ``argv[0]`` の名前が完全一致。
+    - ランナーパッケージ自身の ``__main__.py`` を直接実行した場合: 読み込み済みの
+      ランナーパッケージの実ファイルと一致するときだけ。"""
+    argv0 = str(sys.argv[0] if sys.argv else "")
     main = sys.modules.get("__main__")
     spec = getattr(main, "__spec__", None)
     spec_name = str(getattr(spec, "name", "") or "")
-    return spec_name.startswith("unittest") or spec_name.startswith("pytest") \
-        or argv0 in ("pytest", "py.test") or "unittest" in argv0 \
-        or (argv0 == "__main__.py"
-            and os.path.basename(os.path.dirname(
-                os.path.abspath(str(sys.argv[0])))) in ("unittest", "pytest"))
+    for name in _RUNNER_PACKAGES:
+        if spec_name in (name, name + ".__main__"):
+            return True
+    if os.path.basename(argv0) in ("pytest", "py.test"):
+        return True
+    return _runner_main_file(argv0)
 
 
 def lift_for_tests() -> None:

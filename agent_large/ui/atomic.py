@@ -100,6 +100,58 @@ def _sweep_dangling_links(out: Path) -> None:
             pass
 
 
+def _same_bytes(a: Path, b: Path) -> bool:
+    try:
+        return a.read_bytes() == b.read_bytes()
+    except OSError:
+        return False
+
+
+def _adoptable_names(out: Path, names, removed) -> list[str]:
+    """旧形式の通常ファイルのうち、今回の公開で版別形式へ取り込む名前 (OPUS6-C12)。
+
+    一式に含めた名前に加えて、次を取り込む (取り込むのは内容を失わない場合だけ)。
+    - ``remove`` に挙げた名前が通常ファイルのまま残っている: 現行版に無い、または
+      現行版と同一のときだけ。取り込んでからリンクを外す (切替前に消さない)。
+    - 現行版に同名の公開ファイルがあるのに、公開パスが通常ファイルに戻っている
+      (部分移行・外部書込みの残り): 現行版と内容が同一のときだけリンクへ戻す。
+    現行版と内容が違う通常ファイル、公開一式と無関係なファイルには触れない。"""
+    result = list(names)
+    release = None
+    current = out / "current"
+    if current.is_symlink():
+        cand = Path(os.path.realpath(current))
+        if cand.is_dir():
+            release = cand
+
+    def regular(name: str) -> bool:
+        path = out / name
+        return path.is_file() and not path.is_symlink()
+
+    for name in sorted(removed):
+        if name in result or not regular(name):
+            continue
+        if release is None or not (release / name).exists() \
+                or _same_bytes(release / name, out / name):
+            result.append(name)
+    if release is not None:
+        try:
+            items = sorted(release.iterdir())
+        except OSError:
+            items = []
+        for item in items:
+            name = item.name
+            if name in result or name in removed or not item.is_file():
+                continue
+            try:
+                _check_name(name)
+            except PublishError:
+                continue
+            if regular(name) and _same_bytes(item, out / name):
+                result.append(name)
+    return result
+
+
 def _check_name(name: str) -> str:
     text = str(name or "")
     if not text or "/" in text or "\\" in text or text in (".", "..") \
@@ -225,7 +277,7 @@ def publish_set(out_dir, files: dict, *, only_if_changed: bool = False,
         raise PublishError("remove と files に同じ名前は指定できない")
 
     # 旧形式 (通常ファイル) が残っていれば、先に新旧混在しない形へ移す
-    _migrate_legacy_files(out, list(verified))
+    _migrate_legacy_files(out, _adoptable_names(out, verified, removed))
     current_link = out / "current"
     _sweep_dangling_links(out)
     existing_dir = None

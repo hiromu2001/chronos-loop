@@ -56,6 +56,7 @@ ALLOWED_REASON_CODES = frozenset({
     # 公開版の保留・遅延結果・未登録理由 (Astra第5回)
     "external_execution_held", "reason_unregistered",
     "stale_parent_late_result", "stage_state_unreadable",
+    "stage_in_progress", "stage_lock_unavailable",
     *REASON_CODES, *RUNTIME_STATUSES,
 })
 

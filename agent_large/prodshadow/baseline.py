@@ -20,6 +20,12 @@ from ..metrics import Message, NudgeClassifier, aggregate_kpi
 _DATE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
 
+def _ro_uri(path) -> str:
+    """読取専用で開く SQLite の URI。``?``・``#``・``%`` を含むパスも壊さない
+    (``Path.as_uri()`` でエスケープする。OPUS6-C13)。"""
+    return Path(path).resolve().as_uri() + "?mode=ro"
+
+
 def _in_window(day: str, start: str, end: str) -> bool:
     return start <= day <= end
 
@@ -159,7 +165,7 @@ def build_baseline(ops_root: Path, home: Path,
     harness: dict = {}
     obs = ops_root / "harness/runtime/observation.sqlite3"
     if obs.is_file():
-        con = sqlite3.connect(f"file:{obs}?mode=ro", uri=True)
+        con = sqlite3.connect(_ro_uri(obs), uri=True)
         try:
             harness["observations"] = con.execute(
                 "select count(*) from observations where "
@@ -175,7 +181,7 @@ def build_baseline(ops_root: Path, home: Path,
             con.close()
     roll = ops_root / "harness/runtime/rollout.sqlite3"
     if roll.is_file():
-        con = sqlite3.connect(f"file:{roll}?mode=ro", uri=True)
+        con = sqlite3.connect(_ro_uri(roll), uri=True)
         try:
             harness["shadow_events"] = con.execute(
                 "select count(*) from shadow_events where "

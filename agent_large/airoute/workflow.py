@@ -23,11 +23,15 @@ held / failed なら後続を呼ばない。代替 (fallback) の判断はここ
 from __future__ import annotations
 
 import copy
+import errno
+import fcntl
 import hashlib
 import math
 import json
+import os
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from .adapters import safe_reason_code
@@ -1014,15 +1018,72 @@ class StageWorkflow:
                 status="held", reason_code="stage_in_progress", role=role,
                 desired_target=None, actual_target=None,
                 job_id=job_id, stage_id=stage_id)
+        lock_fd = None
         try:
+            # インスタンスをまたぐ排他 (OPUS6-C10): model_setup のように呼出しの
+            # たびに新しいワークフローを作る経路や、別プロセスの同じ工程も止める。
+            lock_state, lock_fd = self._acquire_stage_lock(job_id, role)
+            if lock_state != "ok" and lock_state != "none":
+                return self._result(
+                    status="held",
+                    reason_code=("stage_in_progress" if lock_state == "busy"
+                                 else "stage_lock_unavailable"),
+                    role=role, desired_target=None, actual_target=None,
+                    job_id=job_id, stage_id=stage_id)
             return self._run_stage_locked(
                 role, prompt, job_id=job_id, stage_id=stage_id,
                 input_digest=input_digest, override=override,
                 diff_id=diff_id, data_tags=data_tags,
                 require_prior_completed=require_prior_completed)
         finally:
+            self._release_stage_lock(lock_fd)
             with self._inflight_lock:
                 self._inflight.discard(key)
+
+    def _stage_lock_dir(self):
+        """工程の排他錠を置く場所。ジャーナルと同じ置き場、無ければ保存先の置き場。
+        どちらも無い (メモリだけの) 構成は、共有する相手がいないので錠なし。"""
+        path = getattr(self.journal, "path", None)
+        if path is not None:
+            return Path(path).parent
+        directory = getattr(self.pending_store, "dir", None)
+        return Path(directory) if directory is not None else None
+
+    def _acquire_stage_lock(self, job_id: str, role: str):
+        """(job, 工程) のファイル錠を非ブロッキングで取る。
+
+        戻り値 (状態, fd): ``ok`` 取得 / ``none`` 錠なしの構成 / ``busy`` 他の実行中 /
+        ``error`` 錠を作れない (保留に倒す)。flock は開いたファイル記述ごとの錠で、
+        同じプロセス内の別インスタンスも別プロセスも止める。保持者が強制終了
+        すれば OS が解放するため、古い錠は残らない。"""
+        directory = self._stage_lock_dir()
+        if directory is None:
+            return "none", None
+        digest = hashlib.sha256(json.dumps(
+            [self.user_id, str(job_id), str(role)],
+            ensure_ascii=False).encode("utf-8")).hexdigest()[:32]
+        fd = None
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            fd = os.open(directory / f".stage-{digest}.lock",
+                         os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return "ok", fd
+        except OSError as exc:
+            if fd is not None:
+                os.close(fd)
+            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                return "busy", None
+            return "error", None
+
+    @staticmethod
+    def _release_stage_lock(fd) -> None:
+        if fd is None:
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
     def _run_stage_locked(self, role: str, prompt: str, *, job_id: str,
                           stage_id: str, input_digest: str = "",
