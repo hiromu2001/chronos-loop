@@ -232,7 +232,8 @@ class NocturnalOrchestrator:
             try:
                 ok, reason = ks.check_automatic(domain)
             except ValueError:
-                ok, reason = True, ""
+                # 不正な名前の確認不能は実行可にしない (保留)
+                ok, reason = False, "stop_state_unreadable"
             if not ok:
                 return reason
         return ""
@@ -240,21 +241,31 @@ class NocturnalOrchestrator:
     def is_domain_enabled(self, domain: str) -> bool:
         return not self.stop_reason(domain)
 
-    def reenable(self, domain: str, *, confirmed: bool) -> bool:
-        """再有効化は明示確認がある時だけ（自動では戻さない）。"""
+    def reenable(self, domain: str, *, confirmed: bool,
+                 expected_generation: int | None = None) -> bool:
+        """再有効化は明示確認と期待世代がある時だけ（自動では戻さない。P0-08）。"""
         if not confirmed or self.state_corrupt:
             return False
+        ks = self.killswitch
+        cleared = False
+        if ks is not None:
+            if expected_generation is None:
+                return False
+            try:
+                cleared = ks.clear("domain", domain,
+                                   expected_generation=expected_generation)
+                still_stopped = (not cleared) and (
+                    ks._read("domain", domain) is not None)
+            except (ValueError, RuntimeError, OSError):
+                return False
+            if still_stopped:
+                # 世代不一致などで物理的な停止が残っている間は、内部の無効化
+                # 記録も残して失敗を返す (停止情報の二つの表現を食い違わせない)。
+                return False
         was_disabled = domain in self.disabled
         if was_disabled:
             del self.disabled[domain]
             self._save()
-        ks = self.killswitch
-        cleared = False
-        if ks is not None:
-            try:
-                cleared = ks.clear("domain", domain)
-            except ValueError:
-                cleared = False
         return was_disabled or cleared
 
     # -- 夜間計画 ------------------------------------------------------------

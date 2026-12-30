@@ -306,6 +306,23 @@ def classify(action, config: GateConfig | None = None) -> GateResult:
     return GateResult(GATE_ALLOW, "越境・持ち出し禁止に該当なし", "")
 
 
+def unrecognized_tags(tags, config: "GateConfig | None" = None) -> list[str]:
+    """持ち出して良いと明示された分類にも、禁止分類にもない (未認識の) タグ。
+
+    送信許可 (接続単位の同意) があっても、未認識タグ付きのデータは個別承認
+    なしに送らない、という共通の承認分類で使う (P0-02)。"""
+    config = config or GateConfig()
+    safe = {_squash(x) for x in (set(SAFE_TAGS) | set(config.extra_safe_tags or ()))}
+    out = []
+    for t in tags or ():
+        if not str(t).strip():
+            continue
+        norm = normalize_tag(t, config)
+        if deny_label(norm, config) is None and _squash(norm) not in safe:
+            out.append(norm)
+    return out
+
+
 def _stringify(obj) -> str:
     if obj is None:
         return ""

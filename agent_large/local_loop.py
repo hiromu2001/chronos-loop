@@ -32,6 +32,9 @@ from .domains.config_loader import (
     load_domain_config,
 )
 from .kernel import Ledger, LeaseRejected, TwoPhaseRunner
+from .kernel.ledger import InvalidTransition, KernelError
+from .kernel.runner import NotApplied
+from .safety.killswitch import KillSwitch
 from .migration import SCHEMA_VERSION, migrate_ledger, schema_version_of
 from .ui.dashboard import ApprovalCard, NightResult, TaskItem, build_dashboard
 from .ui.render import render_html
@@ -240,6 +243,23 @@ def _load_goals(root: Path) -> list[dict]:
 def _load_disabled(root: Path) -> dict:
     """停止情報。壊れていたら自動で再開せず、停止として扱う。"""
     path = _paths(root)["disabled"]
+    base = _load_disabled_file(root, path)
+    # 共通の停止窓口 (DISABLED / DISABLED.fullauto / DISABLED.domain.*) も
+    # 見る。破損・形式不明は全体停止 (P0-08)。
+    summary = KillSwitch(path.parent).summary()
+    if summary["all"] or summary["domains"]:
+        domains = list(DOMAIN_IDS) if summary["all"] else [
+            d for d in (canonical_domain_id(x) for x in summary["domains"])
+            if d in DOMAIN_IDS]
+        merged = sorted(set(base["domains"]) | set(domains))
+        reason = "; ".join(r for r in (base["reason"], summary["reason"]) if r)
+        return {"all": bool(base["all"] or summary["all"]),
+                "domains": merged, "reason": reason or "停止中",
+                "corrupt": base["corrupt"] or summary["unreadable"]}
+    return base
+
+
+def _load_disabled_file(root: Path, path: Path) -> dict:
     if not path.exists():
         return {"all": False, "domains": [], "reason": "", "corrupt": False}
     try:
@@ -402,33 +422,59 @@ def _ro_ledger(root: Path) -> sqlite3.Connection:
 
 
 def _ledger_snapshot(root: Path) -> dict:
-    """読取専用スナップショット。閲覧でDB・ディレクトリを作らない。"""
+    """単一の読取トランザクションによるスナップショット。閲覧でDB・ディレクトリを作らない。"""
     conn = _ro_ledger(root)
     try:
-        tables = {r[0] for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")}
-        if not {"tasks", "effects", "events"} <= tables:
-            raise LocalLoopError("台帳の形式が違います（必須テーブル不足）", 2)
-        tasks = []
-        for r in conn.execute("SELECT * FROM tasks ORDER BY task_id"):
-            d = dict(r)
-            d["depends_on"] = json.loads(d["depends_on"])
-            d["payload"] = json.loads(d["payload"])
-            tasks.append(d)
-        effects = [dict(r) for r in conn.execute(
-            "SELECT * FROM effects ORDER BY created_at, effect_key")]
-        for e in effects:
-            e["result"] = json.loads(e["result"]) if e["result"] else None
-        revision = conn.execute(
-            "SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
-        legacy_unverified = 0
-        if "legacy_task_flags" in tables:
-            legacy_unverified = conn.execute(
-                "SELECT COUNT(*) FROM legacy_task_flags "
-                "WHERE flag='legacy_unverified'").fetchone()[0]
-        return {"tasks": tasks, "effects": effects,
-                "revision": int(revision),
-                "legacy_unverified": int(legacy_unverified)}
+        conn.execute("BEGIN")
+        try:
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"tasks", "effects", "events"} <= tables:
+                raise LocalLoopError("台帳の形式が違います（必須テーブル不足）", 2)
+            tasks = []
+            for r in conn.execute("SELECT * FROM tasks ORDER BY task_id"):
+                d = dict(r)
+                d["depends_on"] = json.loads(d["depends_on"])
+                d["payload"] = json.loads(d["payload"])
+                tasks.append(d)
+            effects = [dict(r) for r in conn.execute(
+                "SELECT * FROM effects ORDER BY created_at, effect_key")]
+            for e in effects:
+                e["result"] = json.loads(e["result"]) if e["result"] else None
+            leases = {}
+            if "leases" in tables:
+                for r in conn.execute(
+                        "SELECT resource_id,expires_at,epoch FROM leases"):
+                    leases[r["resource_id"]] = (float(r["expires_at"]),
+                                                int(r["epoch"]))
+            revision = conn.execute(
+                "SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
+            legacy_unverified = 0
+            if "legacy_task_flags" in tables:
+                legacy_unverified = conn.execute(
+                    "SELECT COUNT(*) FROM legacy_task_flags "
+                    "WHERE flag='legacy_unverified'").fetchone()[0]
+            if "schema_meta" in tables and "evidence_records" in tables:
+                # 旗が個別に欠落していても、検証済みの証拠を持たない完了は
+                # 未再検証に数える (Astra第5回 C-5)。旗付きとの重複は除く。
+                legacy_unverified = conn.execute(
+                    "SELECT COUNT(*) FROM tasks t WHERE t.state='done' AND ("
+                    " EXISTS (SELECT 1 FROM legacy_task_flags f WHERE "
+                    "  f.task_id=t.task_id AND f.flag='legacy_unverified') "
+                    " OR NOT EXISTS (SELECT 1 FROM evidence_records v WHERE "
+                    "  v.task_id=t.task_id AND v.verdict='verified'))"
+                ).fetchone()[0] if "legacy_task_flags" in tables else \
+                    conn.execute(
+                        "SELECT COUNT(*) FROM tasks t WHERE t.state='done' "
+                        "AND NOT EXISTS (SELECT 1 FROM evidence_records v "
+                        "WHERE v.task_id=t.task_id AND v.verdict='verified')"
+                    ).fetchone()[0]
+            return {"tasks": tasks, "effects": effects, "leases": leases,
+                    "taken_at": float(time.time()),
+                    "revision": int(revision),
+                    "legacy_unverified": int(legacy_unverified)}
+        finally:
+            conn.execute("ROLLBACK")
     finally:
         conn.close()
 
@@ -605,8 +651,18 @@ def status(root: str | Path) -> tuple[dict, int]:
     by_state: dict[str, int] = {}
     for t in tasks:
         by_state[t["state"]] = by_state.get(t["state"], 0) + 1
-    needs_reconcile = [e for e in effects
-                       if e["status"] in ("intent", "unknown", "dispatching")]
+    # 実行中 (タスクが running の dispatching) は照合待ちに含めない。
+    # 実行中と回復待ちを二重に数えない (R11)。
+    # 共通判定 dispatching_is_alive (資源・世代・期限・取得時刻の一致) を使い、
+    # 失効・世代不一致の dispatching は照合待ちにする (run と同じ。R11)。
+    from agent_large.ui.live import dispatching_is_alive
+    leases = snap.get("leases") or {}
+    taken_at = float(snap.get("taken_at", 0.0))
+    needs_reconcile = [
+        e for e in effects
+        if e["status"] in ("intent", "unknown")
+        or (e["status"] == "dispatching"
+            and not dispatching_is_alive(e, leases, taken_at))]
     waiting = [t for t in tasks
                if t["state"] in ("blocked-gate", "blocked-user-fact")]
     done_times = [t["updated_at"] for t in tasks if t["state"] == "done"]
@@ -614,15 +670,31 @@ def status(root: str | Path) -> tuple[dict, int]:
                        if e["status"] == "confirmed"]
     last = max(done_times + confirmed_times, default=None)
     reports = []
+    reports_version = None
     reports_dir = _paths(root)["reports"]
     if reports_dir.is_dir():
-        for path in sorted(reports_dir.iterdir()):
-            if path.is_file() and not path.name.startswith("."):
+        from agent_large.ui.atomic import PublishError, read_published_set
+        try:
+            # 表示一式は同じ版を1回だけ固定して読む (複数ファイルを読む間に
+            # 版が切り替わっても新旧が混ざらない。R10)。
+            reports_version, pinned = read_published_set(reports_dir)
+            for name, body in sorted(pinned.items()):
+                if name.startswith("."):
+                    continue
                 reports.append({
-                    "path": str(path.relative_to(root)),
-                    "bytes": path.stat().st_size,
-                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                    "path": str((reports_dir / name).relative_to(root)),
+                    "bytes": len(body),
+                    "sha256": hashlib.sha256(body).hexdigest(),
                 })
+        except PublishError:
+            # 版別形式になる前 (旧形式・未生成) は、通常ファイルを列挙する
+            for path in sorted(reports_dir.iterdir()):
+                if path.is_file() and not path.name.startswith("."):
+                    reports.append({
+                        "path": str(path.relative_to(root)),
+                        "bytes": path.stat().st_size,
+                        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                    })
     try:
         schema = schema_version_of(_paths(root)["ledger"])
     except Exception:
@@ -645,6 +717,7 @@ def status(root: str | Path) -> tuple[dict, int]:
         "last_success_at": (datetime.fromtimestamp(last, timezone.utc)
                             .isoformat() if last else None),
         "reports": reports,
+        "reports_version": reports_version,
         "tasks_by_state": by_state,
         "task_total": len(tasks),
         "goals": [g["goal_id"] for g in goals],
@@ -709,10 +782,19 @@ def _plans(root: Path, goals: list[dict]) -> list[dict]:
     return plans
 
 
-def _effect_input(plan: dict) -> dict:
-    return {"handler": "experiment_compare",
+def _pin_spec(root: Path, plan: dict) -> dict:
+    """実行開始と同時に固定する完了条件 (P0-06)。決定的に作る。"""
+    comparison_path, _ = _artifact_paths(root, plan)
+    return {"run_id": f"{plan['task_id']}@{plan['input_version'][:16]}",
             "input_version": plan["input_version"],
-            "spec_hash": plan["spec_hash"]}
+            "spec_hash": plan["spec_hash"],
+            "required": [{"path": str(comparison_path), "kind": "json",
+                          "min_size": 1}]}
+
+
+def _effect_input(plan: dict) -> str:
+    """効果の入力版 (pin / 証拠と同一の正本 input_version を使う。P0-06)。"""
+    return str(plan["input_version"])
 
 
 def _artifact_paths(root: Path, plan: dict) -> tuple[Path, Path]:
@@ -871,14 +953,44 @@ def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
         if state != "valid" or summary is None:
             return base | {"outcome": "needs_reconcile", "executed": False,
                            "reason": "完了済みですが成果物を再検証できません"}
+        if task.get("legacy_unverified"):
+            # 旧版で完了した操作は、成果物の実体を再検証できたときだけ旗を外す
+            # (再実行しない。検証できなければ旗を残し、依存を解放しない。P0-07)。
+            comparison_path, _ = _artifact_paths(root, plan)
+            item = {"path": str(comparison_path), "kind": "json",
+                    "verified": True, "sha256": summary["sha256"],
+                    "size": summary["bytes"], "task_id": plan["task_id"],
+                    "input_version": plan["input_version"],
+                    "spec_hash": plan["spec_hash"]}
+            pinned = ledger.latest_run_pin(plan["task_id"])
+            if pinned is None:
+                # 対象の実行・試行が固定されていない旧版完了は、対応を確認できない
+                # ので旗を外さない (専用の再検証手続きは pin の完全一致が必須)。
+                return base | {"outcome": "needs_reconcile", "executed": False,
+                               "reason": "旧版で完了した成果物の対象実行が"
+                                         "固定されていないため再検証できません"}
+            item["run_id"] = pinned["run_id"]
+            item["attempt_no"] = pinned["attempt_no"]
+            item["input_version"] = pinned["input_version"]
+            item["spec_hash"] = pinned["spec_hash"]
+            try:
+                ledger.reverify_legacy_done(
+                    plan["task_id"], [item], run_id=pinned["run_id"],
+                    attempt_no=int(pinned["attempt_no"]),
+                    input_version=pinned["input_version"],
+                    spec_hash=pinned["spec_hash"])
+            except KernelError:
+                return base | {"outcome": "needs_reconcile", "executed": False,
+                               "reason": "旧版で完了した成果物を再検証できません"}
         review_id = _ensure_review(ledger, plan, summary)
         return base | {"outcome": "already_done", "executed": False,
                        "review_task_id": review_id, "summary": summary}
-    # 依存工程が終わっていなければ実行しない。
+    # 依存工程が終わっていなければ実行しない。旧版未再検証の done では解放しない (P0-07)。
     for dep in plan["step"].get("depends_on", []):
         dep_id = f"{goal['goal_id']}:{dep}:{plan['input_version'][:12]}"
         dep_task = ledger.find_task(dep_id)
-        if dep_task is None or dep_task["state"] != "done":
+        if dep_task is None or dep_task["state"] != "done" \
+                or dep_task.get("legacy_unverified"):
             return base | {"outcome": "waiting_dependency", "executed": False,
                            "reason": f"依存工程 {dep} が未完了です"}
     effect = runner.get_effect(plan["task_id"], _effect_input(plan))
@@ -897,6 +1009,14 @@ def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
         return base | {"outcome": "waiting", "executed": False,
                        "reason": f"状態 {task['state']} のため実行しません"}
 
+    # 完了条件は実行開始 (intent 確定) と同じトランザクションで固定する
+    # (P0-06)。試行番号は共通ランナーの試行数から確定する。
+    prior = runner.get_effect(plan["task_id"], _effect_input(plan))
+    attempt_no = 1 if prior is None else (
+        int(prior["attempts"]) + 1 if prior["status"] == "failed"
+        else int(prior["attempts"]))
+    pin_spec = _pin_spec(root, plan)
+    run_id = pin_spec["run_id"]
     try:
         lease = ledger.acquire_lease(
             plan["task_id"], f"local-loop-{uuid.uuid4().hex[:8]}", 600)
@@ -910,8 +1030,18 @@ def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
             executed = True
             return _write_artifact(root, plan)
 
+        # PRE-C01: 実際に実行する関数そのものを組み込み処理として登録する。
+        # 工程名だけの登録では local_only 実行・未適用照合を許可しない。
+        runner.register_local_builtin("run", effect_fn)
+
         result = runner.run(plan["task_id"], _effect_input(plan), effect_fn,
-                            lease=lease)
+                            lease=lease, stop_domain=plan["domain"],
+                            skill=str((plan.get("step") or {}).get("skill") or ""),
+                            spec_hash=plan["spec_hash"],
+                            local_only=True, pin=pin_spec)
+        if result["status"] in ("confirmed", "duplicate_confirmed", "unknown",
+                                "needs_reconcile") and result.get("attempts"):
+            attempt_no = int(result["attempts"])
         if result["status"] == "needs_reconcile":
             state, summary = _artifact_state(root, plan)
             if state == "valid" and summary is not None:
@@ -920,10 +1050,29 @@ def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
                     lambda: (True, summary), lease=lease)
             elif state == "absent":
                 # ローカル成果物が無い＝未適用が確定。再試行は1回だけ。
-                runner.reconcile(plan["task_id"], _effect_input(plan),
-                                 lambda: False, lease=lease)
+                # ローカル実験専用: scope=local の操作だけ、成果物不在を
+                # 未適用の証明として扱う。外部操作へ流用しない (P0-01)。
+                prior_eff = runner.get_effect(plan["task_id"], _effect_input(plan))
+                proof = NotApplied.for_effect(
+                    "local_artifact_absent", "experiment_compare",
+                    prior_eff or {})
+                rec = runner.reconcile(
+                    plan["task_id"], _effect_input(plan),
+                    lambda: proof, lease=lease)
+                if not rec.get("reconciled") or rec.get("status") != "failed":
+                    return base | {"outcome": "needs_reconcile",
+                                   "executed": executed,
+                                   "reason": rec.get("reason")
+                                             or "照合で未適用が確定しませんでした"}
+                # 照合成功を確認してから、次の試行を新しい固定条件で開始する。
                 result = runner.run(plan["task_id"], _effect_input(plan),
-                                    effect_fn, lease=lease)
+                                    effect_fn, lease=lease,
+                                    stop_domain=plan["domain"],
+                            skill=str((plan.get("step") or {}).get("skill") or ""),
+                                    spec_hash=plan["spec_hash"],
+                                    local_only=True, pin=pin_spec)
+                if result.get("attempts"):
+                    attempt_no = int(result["attempts"])
             else:
                 return base | {"outcome": "needs_reconcile",
                                "executed": executed,
@@ -936,12 +1085,32 @@ def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
                                "executed": executed,
                                "reason": "確定済みですが成果物を検証できません"}
             comparison_path, _ = _artifact_paths(root, plan)
+            # 完了条件は実行開始 (intent 確定) と同じトランザクションで固定済み
+            # でなければならない。実行結果の取得後に初めて固定する経路は
+            # 持たない (P0-06)。固定が無い・実行時と違うなら照合手続きへ回す。
+            pinned = ledger.latest_run_pin(plan["task_id"])
+            if pinned is None or (
+                    pinned["run_id"], pinned["attempt_no"],
+                    pinned["input_version"], pinned["spec_hash"],
+                    pinned["required"]) != (
+                    pin_spec["run_id"], attempt_no, pin_spec["input_version"],
+                    pin_spec["spec_hash"],
+                    ledger._normalize_pin(
+                        pin_spec["run_id"], attempt_no,
+                        pin_spec["input_version"], pin_spec["spec_hash"],
+                        pin_spec["required"])[0]):
+                return base | {"outcome": "needs_reconcile",
+                               "executed": executed,
+                               "reason": "実行開始時に固定された完了条件が"
+                                         "ありません。通常の自動完了にせず"
+                                         "照合してください"}
             ledger.transition(
                 plan["task_id"], "done", lease=lease,
                 evidence=[{"path": str(comparison_path), "kind": "json",
                            "verified": True, "sha256": summary["sha256"],
                            "size": summary["bytes"],
                            "task_id": plan["task_id"],
+                           "run_id": run_id, "attempt_no": attempt_no,
                            "input_version": plan["input_version"],
                            "spec_hash": plan["spec_hash"]}])
             review_id = _ensure_review(ledger, plan, summary)
@@ -996,6 +1165,7 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict) -> list[str
             latest[goal_id] = (t["updated_at"], t, effect["result"])
     night_results = []
     summaries = []
+    unreadable_results: list[str] = []
     for goal_id in sorted(latest):
         _, task, summary = latest[goal_id]
         comparison_path = root / summary.get("artifact_ref", "")
@@ -1003,15 +1173,32 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict) -> list[str
             result = json.loads(comparison_path.read_text(encoding="utf-8"))
             line = _summary_line(result)
         except (OSError, ValueError, KeyError):
-            line = f"実験 {summary.get('experiment_id')} の比較が完了しました。"
+            # 成果物を読めないときは完了として見せない (R11)。読めない旨を
+            # 載せ、成果数・夜間成果には数えない。
+            unreadable_results.append(
+                f"実験 {summary.get('experiment_id')} の成果物を読めません。"
+                "完了扱いにせず確認してください。")
+            continue
         summaries.append((task, summary, line))
         night_results.append(NightResult(
             domain=task["domain"] or "dev",
             title=f"実験 {summary.get('experiment_id')} の比較",
             summary=line, evidence_count=1))
+    from agent_large.ui.live import dispatching_is_alive
+    leases = snap.get("leases") or {}
+    taken_at = float(snap.get("taken_at", 0.0))
+    # ui/live.py と同じ共通判定: 期限切れ・世代不一致の dispatching 効果は
+    # 実行中ではなく回復待ちへ一本化する (R11)。
+    stale_dispatching_tasks = {
+        e["task_id"] for e in effects
+        if e["status"] == "dispatching"
+        and not dispatching_is_alive(e, leases, taken_at)
+    }
     running_loops = [{"loop_id": t["task_id"], "domain": t["domain"],
                       "title": t["title"], "state": "running"}
-                     for t in tasks if t["state"] == "running"]
+                     for t in tasks
+                     if t["state"] == "running"
+                     and t["task_id"] not in stale_dispatching_tasks]
     disabled_domains = list(DOMAIN_IDS) if disabled["all"] \
         else disabled["domains"]
     dashboard = build_dashboard(
@@ -1027,8 +1214,11 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict) -> list[str
     dashboard["revision"] = snap["revision"]
     dashboard["domain_labels"] = dict(cfg.labels)
 
-    needs_reconcile = [e for e in effects
-                       if e["status"] in ("intent", "unknown", "dispatching")]
+    needs_reconcile = [
+        e for e in effects
+        if e["status"] in ("intent", "unknown")
+        or (e["status"] == "dispatching"
+            and not dispatching_is_alive(e, leases, taken_at))]
     waiting = [t for t in tasks
                if t["state"] in ("blocked-gate", "blocked-user-fact")]
     failed = [t for t in tasks if t["state"] == "failed"]
@@ -1042,6 +1232,8 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict) -> list[str
         if needs_reconcile:
             lines += [f"照合待ち: {len(needs_reconcile)}件"
                       "（再実行せず成果物と照合してください）", ""]
+        for text in unreadable_results:
+            lines += [text, ""]
         if summaries:
             for task, summary, line in summaries:
                 lines += [line, "",
@@ -1075,11 +1267,11 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict) -> list[str
         "digest-morning.md": digest("morning").encode("utf-8"),
         "digest-evening.md": digest("evening").encode("utf-8"),
     }
-    written = []
-    for name, data in files.items():
-        if _write_if_changed(reports_dir / name, data):
-            written.append(f"private/reports/{name}")
-    return written
+    # 表示ファイル一式は、作業用に生成・検証してから置換する。途中失敗で
+    # 新旧の版が混在しない (R10)。変更のないファイルは触らない。
+    from agent_large.ui.atomic import publish_set
+    changed = publish_set(reports_dir, files, only_if_changed=True)
+    return [f"private/reports/{name}" for name in changed]
 
 
 def run_once(root: str | Path, dry_run: bool = False,
@@ -1136,7 +1328,10 @@ def run_once(root: str | Path, dry_run: bool = False,
         disabled = _load_disabled(root)
         plans = _plans(root, goals)
         ledger = Ledger(str(_paths(root)["ledger"]))
-        runner = TwoPhaseRunner(ledger)
+        runner = TwoPhaseRunner(
+            ledger, killswitch=KillSwitch(_paths(root)["disabled"].parent))
+        # ローカル実験の成果物書込み関数は _process_plan が実関数を
+        # register_local_builtin で登録する (PRE-C01)。
         for plan in plans:
             if executed >= max_steps:
                 outcomes.append({"goal_id": plan["goal"]["goal_id"],
@@ -1156,10 +1351,11 @@ def run_once(root: str | Path, dry_run: bool = False,
         written = _generate_reports(root, cfg, disabled)
     status_result, _ = status(root)
     exit_code = 0
-    if any(o["outcome"] in ("invalid_input", "failed") for o in outcomes):
+    if any(o["outcome"] in ("invalid_input", "failed", "attempts_exhausted")
+           for o in outcomes):
         exit_code = 1
-    if any(o["outcome"] in ("needs_reconcile", "disabled") for o in outcomes) \
-            or status_result["needs_reconcile"]:
+    if any(o["outcome"] in ("needs_reconcile", "disabled", "stopped")
+           for o in outcomes) or status_result["needs_reconcile"]:
         exit_code = 3
     result = {
         "root": str(root),

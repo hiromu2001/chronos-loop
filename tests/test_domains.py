@@ -337,8 +337,8 @@ class TestHobby(unittest.TestCase):
 
     def test_total_cost_comparison_picks_cheapest_usable(self):
         obs = self.a.normalize({"ts": TS, "offers": [
-            {"id": "cheap-base", "base_price": 90, "fees": [40, 10]},
-            {"id": "true-cheap", "base_price": 100, "fees": [5]},
+            {"id": "cheap-base", "base_price": 90, "fees": [40, 10], "usable": True},
+            {"id": "true-cheap", "base_price": 100, "fees": [5], "usable": True},
             {"id": "unusable", "base_price": 10, "fees": [], "usable": False}]})
         self.assertEqual(obs.metric("cheapest_total"), 105.0)
         notify = [p for p in self.a.propose(obs)
@@ -348,16 +348,39 @@ class TestHobby(unittest.TestCase):
 
     def test_purchase_always_gated_and_within_budget(self):
         obs = self.a.normalize({"ts": TS, "offers": [
-            {"id": "x", "base_price": 100, "fees_total": 10}]})
+            {"id": "x", "base_price": 100, "fees_total": 10, "usable": True}]})
         purchase = [p for p in self.a.propose(obs) if p.action == "purchase"][0]
         self.assertEqual(purchase.gate.decision, GATE_HOLD)
 
     def test_over_budget_keeps_watching(self):
         obs = self.a.normalize({"ts": TS, "offers": [
-            {"id": "x", "base_price": 200, "fees": []}]})
+            {"id": "x", "base_price": 200, "fees": [], "usable": True}]})
         acts = actions(self.a.propose(obs))
         self.assertIn("keep_watching", acts)
         self.assertNotIn("purchase", acts)
+
+    def test_missing_usable_is_unconfirmed_not_purchasable(self):
+        """P1(R12): usable の欠測を肯定扱いしない。購入・通知に出さず確認待ち。"""
+        for offer in ({"id": "x", "base_price": 100, "fees_total": 10},
+                      {"id": "x", "base_price": 100, "fees_total": 10,
+                       "usable": None}):
+            obs = self.a.normalize({"ts": TS, "offers": [offer]})
+            self.assertEqual(obs.metric("usable_offer_count"), 0.0)
+            self.assertEqual(obs.metric("unconfirmed_offer_count"), 1.0)
+            acts = actions(self.a.propose(obs))
+            self.assertEqual(acts, ["confirm_availability"])
+            self.assertNotIn("purchase", acts)
+            self.assertNotIn("notify_price_drop", acts)
+
+    def test_unconfirmed_offer_never_chosen_even_if_cheaper(self):
+        obs = self.a.normalize({"ts": TS, "offers": [
+            {"id": "cheap-but-unknown", "base_price": 10},
+            {"id": "ok", "base_price": 100, "usable": True}]})
+        props = self.a.propose(obs)
+        notify = [p for p in props if p.action == "notify_price_drop"][0]
+        self.assertEqual(notify.payload["offer_id"], "ok")
+        confirm = [p for p in props if p.action == "confirm_availability"][0]
+        self.assertEqual(confirm.payload["offer_ids"], ["cheap-but-unknown"])
 
     def test_no_usable_offers(self):
         obs = self.a.normalize({"ts": TS, "offers": [

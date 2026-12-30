@@ -84,7 +84,7 @@ KNOWN_CLIS: dict[str, KnownCli]
 
 ### 4.2 許可をもらった後：`detect`（段階1）
 1. 有効な `local_probe` 許可がなければ、exit 3 `probe_not_approved` で止めます。
-2. 調べる対象は「許可 ∩ 本人が選んだもの ∩ KNOWN_CLIS」だけです。選ばれていないものは**調べずに** `not_selected` として一覧に出します。
+2. 調べる対象は「許可 ∩ 本人が選んだもの ∩ KNOWN_CLIS」だけです。選ばれていないものは**調べず**、一覧（通常出力）にも保存にも載せません。
 3. 安全なPATHを作ります。絶対パスで実在し、作業ルートの外にあり、誰でも書き込めるディレクトリではないものだけ残します。`.`・空要素・相対パスは捨てます。そのうえで `shutil.which(name, path=…)` を呼びます。
 4. realpath を確認し、所有者が root か本人でない／誰でも書き込める／通常ファイルでない／実行権がない場合は `untrusted_location` にします。
 5. size・mtime・sha256 を記録します（ハッシュは64MBまで。超えたら size と mtime だけ）。**起動はしません**（`--version` も呼びません。自動更新やテレメトリ送信を避けるため）。
@@ -201,7 +201,8 @@ import・adapter/billing変更 → 許可が失効、runtime は unverified へ
 - T2 許可なしの detect が exit 3 `probe_not_approved` になり、ファイルを作らない
 - T3 stdin に `approved` / `consent` を入れても無効
 - T4 許可後の detect で `detected` になり、印ファイルは作られない
-- T5 選んでいない系統は stat されず、`not_selected` として一覧に出る
+- T5 選んでいない系統は stat されず、通常出力・保存状態のどちらにも出ない
+  （**原設計からの変更**：原設計は「`not_selected` として一覧に出す」でした。Astra再レビューT5の指摘で、選んでいない系統の存在を出力や保存に残さない方針（情報最小化・探索しない）に変えています）
 - T6 local_probe は1回使ったら失効、15分を過ぎても失効
 - T7 作業ルート配下・`.`・誰でも書き込める場所の偽CLIは採用しない
 - T8 一覧にないアダプターは `unsupported` で、PATH を見ない

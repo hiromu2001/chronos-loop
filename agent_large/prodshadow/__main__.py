@@ -47,6 +47,9 @@ def main(argv=None) -> int:
     ap.add_argument("--state", default=None)
     ap.add_argument("--end", default=None,
                     help="省略時は実行日（ローカルTZ）")
+    ap.add_argument("--approve-reference-sha256", default=None,
+                    help="事前に承認した参照実装 (queue-advance.py) の SHA-256。"
+                         "一致するバイト列だけを隔離して実行する")
     a = ap.parse_args(argv)
     ops = Path(a.ops)
     state = Path(a.state) if a.state else ops / "agent-large-shadow"
@@ -60,7 +63,7 @@ def main(argv=None) -> int:
     if a.cmd in ("cycle", "all"):
         # 前提不足は複製・状態作成の前に、対応方法付きで止める。
         try:
-            preflight_shadow(ops)
+            pre = preflight_shadow(ops)
         except ShadowPreflightError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -70,17 +73,33 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return 2
     state.mkdir(parents=True, exist_ok=True)
+    rc = 0  # R09/R16: 比較失敗・切戻しドリル失敗は非0終了にする
     if a.cmd in ("cycle", "all"):
-        result = run_cycle(ops, state)
+        # 参照実装は preflight で1回だけ取得したものを再利用する (二重読込なし)
+        result = run_cycle(ops, state, preflight=pre,
+                           approved_reference_sha256=a.approve_reference_sha256)
         out["cycle"] = result.render()
         print(result.render())
+        reasons = result.failure_reasons()
+        if reasons:
+            rc = 1
+            print("SHADOW_FAILED " + " | ".join(reasons), file=sys.stderr)
     if a.cmd in ("drill", "all"):
-        d = drill(state, (ops / "work-queue.md").read_bytes())
+        try:
+            d = drill(state, (ops / "work-queue.md").read_bytes())
+        except Exception as exc:  # 生の例外文は出さない (型名のみ)
+            d = {"ok": False, "error": type(exc).__name__,
+                 "switch_generation": None, "rollback_generation": None,
+                 "rejected": {}}
         out["drill"] = d
         (state / "switch-drill.json").write_text(
             json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"SWITCH_DRILL ok={int(d['ok'])} gen={d['switch_generation']}"
               f"->{d['rollback_generation']} rejected={d['rejected']}")
+        if not d["ok"]:
+            rc = 1
+            print("SWITCH_DRILL_FAILED 切戻しドリルが成立しませんでした",
+                  file=sys.stderr)
     if a.cmd in ("baseline", "all"):
         b = build_baseline(ops, Path.home(),
                            dt.date.fromisoformat(a.end) if a.end else None)
@@ -93,7 +112,7 @@ def main(argv=None) -> int:
               f"feedback={b['sources']['feedback_log']['rows']} "
               f"nudge_proxy={b['nudge_proxy']['total']} "
               f"lint={b['sources']['lint_ledger']['entries']}")
-    return 0
+    return rc
 
 
 if __name__ == "__main__":

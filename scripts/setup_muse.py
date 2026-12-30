@@ -60,7 +60,7 @@ def main(argv=None) -> int:
         return 0
     print("[setup] テスト実行中...")
     result = subprocess.run(
-        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", "."],
+        [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-t", "."],
         cwd=ROOT,
     )
     if result.returncode == 0:

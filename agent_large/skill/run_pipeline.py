@@ -65,8 +65,13 @@ def malicious_check():
             "sandbox_refused": refused}
 
 
-def main(names=None):
-    fetcher = GitHubFetcher()
+def main(names=None, allow_network=False, out_dir=None):
+    """allow_network は argv の --allow-network からだけ渡す (既定は通信なし)。
+    結果 manifest は非公開領域 (既定 ./private/skill/) に書く。"""
+    if allow_network is not True:
+        print("GitHub への通信には --allow-network が必要です。通信はしていません。")
+        return {"status": "network-consent-required", "candidates": []}
+    fetcher = GitHubFetcher(network_consent=True)
     queries = generate_search_queries(
         ["agent skill", "cron parser", "text table formatting"],
         ["slow iterable pipeline"], ["mcp"])
@@ -77,15 +82,17 @@ def main(names=None):
         try:
             result, _ = run_candidate(fetcher, spec)
         except Exception as e:  # 取得失敗は候補単位で記録して続行
+            # 生の例外文は保存しない (型名のみ)
             result = {"name": spec["name"], "repo": spec["repo"],
-                      "status": "fetch-failed", "error": str(e)[:300]}
+                      "status": "fetch-failed", "error": type(e).__name__}
         results.append(result)
         print(f"{result['name']:20} {result.get('decision','-'):22} "
               f"status={result.get('status')} lic={result.get('license')} "
               f"files={len(result.get('bundle_files', []))} "
               f"sandbox={bool(result.get('sandbox') and result['sandbox']['passed'])}")
-    out = Path(__file__).parent / \
-        f"manifest-{datetime.date.today().isoformat()}.json"
+    out_root = Path(out_dir) if out_dir else Path.cwd() / "private" / "skill"
+    out_root.mkdir(parents=True, exist_ok=True)
+    out = out_root / f"manifest-{datetime.date.today().isoformat()}.json"
     if names and out.exists():  # 部分再実行は既存manifestへマージ
         old = json.loads(out.read_text())
         by_name = {r["name"]: r for r in old.get("candidates", [])}
@@ -121,4 +128,5 @@ def main(names=None):
 
 if __name__ == "__main__":
     import sys
-    main(names=set(sys.argv[1:]) or None)
+    _args = [a for a in sys.argv[1:] if a != "--allow-network"]
+    main(names=set(_args) or None, allow_network="--allow-network" in sys.argv[1:])

@@ -13,6 +13,8 @@ import argparse
 import json
 import re
 import sqlite3
+import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -160,6 +162,7 @@ def parse_work_queue(text: str) -> tuple[list[QueueTask], list[str]]:
             saw_content = True
             continue
         if line.startswith("#"):
+            saw_content = True
             continue
         saw_content = True
         if line.startswith("|"):
@@ -238,7 +241,9 @@ def _approval_for_task(task_id: str, domain: str, title: str, state: str,
 
 def _dashboard_from_queue_tasks(tasks: list[QueueTask], warnings=None,
                                 night_results=None,
-                                disabled_domains=None) -> tuple[dict, int]:
+                                disabled_domains=None,
+                                stop_reasons=None,
+                                proposals=None) -> tuple[dict, int]:
     redactions = 0
     items: list[TaskItem] = []
     approvals: list[ApprovalCard] = []
@@ -260,24 +265,30 @@ def _dashboard_from_queue_tasks(tasks: list[QueueTask], warnings=None,
                                 night_results=night_results,
                                 running_loops=loops,
                                 disabled_domains=disabled_domains,
+                                stop_reasons=stop_reasons,
+                                proposals=proposals,
                                 warnings=list(warnings or []))
     return dashboard, redactions
 
 
 def dashboard_from_queue(queue_path: str | Path = DEFAULT_QUEUE,
-                         night_results=None, disabled_domains=None) -> dict:
+                         night_results=None, disabled_domains=None,
+                         stop_reasons=None, proposals=None) -> dict:
     """実キュー → 一覧画面データ＋取込メタ（警告・伏せ件数・出典）。"""
     path = Path(queue_path)
     tasks, warnings = parse_work_queue(path.read_text(encoding="utf-8"))
     dashboard, redactions = _dashboard_from_queue_tasks(
-        tasks, warnings, night_results, disabled_domains)
+        tasks, warnings, night_results, disabled_domains, stop_reasons,
+        proposals)
+    # 解析警告 (読取不能行・件数不一致など) があるキューは自動処理へ回さず保留する
     dashboard["source"] = {"kind": "work_queue", "path": path.name,
                            "task_count": len(tasks), "warnings": warnings,
+                           "quarantined": bool(warnings),
                            "redactions": redactions}
     return dashboard
 
 
-def read_ledger_snapshot(db_path: str | Path) -> dict:
+def read_ledger_snapshot(db_path: str | Path, now: float | None = None) -> dict:
     """台帳を1つの読取トランザクションで読む。閲覧でDB・親Dirを作らない。
 
     ディレクトリ作成・DDL・ジャーナルモード変更は行わない（mode=ro）。
@@ -313,9 +324,20 @@ def read_ledger_snapshot(db_path: str | Path) -> dict:
             tasks = [dict(r) for r in conn.execute(
                 "SELECT task_id,title,domain,state,depends_on,deadline "
                 "FROM tasks ORDER BY task_id")]
+            eff_cols = {r[1] for r in conn.execute("PRAGMA table_info(effects)")}
+            lease_col = "lease_resource" if "lease_resource" in eff_cols \
+                else "'' AS lease_resource"
+            epoch_col = "epoch" if "epoch" in eff_cols else "0 AS epoch"
             effects = [dict(r) for r in conn.execute(
-                "SELECT effect_key,task_id,input_version,status,result,attempts "
-                "FROM effects ORDER BY effect_key")]
+                "SELECT effect_key,task_id,input_version,status,result,attempts,"
+                f"{lease_col},{epoch_col} FROM effects ORDER BY effect_key")]
+            # 実行中か回復待ちかの判定に使う。同じ読取トランザクション内で読む
+            leases = {}
+            if "leases" in tables:
+                for r in conn.execute(
+                        "SELECT resource_id,expires_at,epoch FROM leases"):
+                    leases[r["resource_id"]] = (float(r["expires_at"]),
+                                                int(r["epoch"]))
             events = [dict(r) for r in conn.execute(
                 "SELECT seq,event_id,ts,component,type,task_id,epoch,payload,"
                 "prev_hash,hash FROM events ORDER BY seq")]
@@ -353,20 +375,52 @@ def read_ledger_snapshot(db_path: str | Path) -> dict:
             break
         prev = r["hash"]
     return {"tasks": tasks, "effects": effects, "events": events,
+            "leases": leases,
+            "taken_at": float(time.time() if now is None else now),
             "revision": int(events[-1]["seq"]) if events else 0,
             "chain_ok": chain_ok, "event_count": len(events)}
 
 
+def dispatching_is_alive(effect: dict, leases: dict, taken_at: float) -> bool:
+    """dispatching 効果が有効なリースに束縛された実行中か (R11 共通判定)。
+
+    資源・世代・期限・取得時刻の一致を要求し、欠落・期限切れ・世代不一致は
+    回復待ち (False) へ分類する。"""
+    resource = effect.get("lease_resource") or ""
+    if not resource:
+        return False
+    lease_info = (leases or {}).get(resource)
+    if not isinstance(lease_info, tuple) or len(lease_info) != 2:
+        return False
+    lease_until, lease_epoch = lease_info
+    return (float(lease_until) > float(taken_at)
+            and int(lease_epoch) == int(effect.get("epoch") or 0))
+
+
 def dashboard_from_ledger(db_path: str | Path, night_results=None,
-                          disabled_domains=None) -> dict:
-    """台帳DB → 一覧画面データ。読取専用で、要判断を種類別に集約する。"""
-    snap = read_ledger_snapshot(db_path)
+                          disabled_domains=None, stop_reasons=None,
+                          snapshot: dict | None = None,
+                          proposals=None) -> dict:
+    """台帳DB → 一覧画面データ。読取専用で、要判断を種類別に集約する。
+
+    snapshot を渡すと、その読取結果だけから生成する (投影・集計・表示を
+    同一スナップショットにするため)。省略時は1回の読取で取る。"""
+    snap = snapshot if snapshot is not None else read_ledger_snapshot(db_path)
     items: list[TaskItem] = []
     loops: list[dict] = []
     approvals: list[ApprovalCard] = []
     redactions = 0
     domain_by_task: dict[str, str] = {}
     title_by_task: dict[str, str] = {}
+    leases = snap.get("leases") or {}
+    taken_at = float(snap.get("taken_at", 0.0))
+    # 期限切れ・世代不一致の dispatching 効果を持つタスクは実行中から外し、
+    # 回復待ちへ一本化する (二重表示と見落としの双方を防ぐ。R11)。
+    stale_dispatching_tasks: set[str] = {
+        e["task_id"] for e in snap["effects"]
+        if e["status"] == "dispatching"
+        and not dispatching_is_alive(e, leases, taken_at)
+    }
     for t in snap["tasks"]:
         title, n = redact(str(t["title"]))
         redactions += n
@@ -377,12 +431,24 @@ def dashboard_from_ledger(db_path: str | Path, night_results=None,
         if t["state"] in ("blocked-gate", "blocked-user-fact"):
             approvals.append(_approval_for_task(
                 t["task_id"], domain, title, t["state"]))
-        if t["state"] == "running":
+        if t["state"] == "running" and t["task_id"] not in stale_dispatching_tasks:
             loops.append({"loop_id": t["task_id"], "domain": domain,
                           "title": title, "state": "running"})
     # 成否不明の効果は「照合待ち」。再実行を促さず、所属分野で表示する。
     # 同じタスクに要承認/要回答があっても、照合は別の判断として区別する。
     for e in snap["effects"]:
+        if e["status"] == "dispatching":
+            if dispatching_is_alive(e, leases, taken_at):
+                continue  # 実行中として running_loops 側に出ている
+            approvals.append(ApprovalCard(
+                approval_id=f"recovery:{e['effect_key'][:12]}",
+                domain=domain_by_task.get(e["task_id"], "dev"),
+                title=f"回復待ち: {title_by_task.get(e['task_id'], e['task_id'])}",
+                payload={"effect_key": e["effect_key"], "status": "dispatching",
+                         "task_id": e["task_id"]},
+                risk="実行主体がいない送信中の効果。再実行せず照合で確定させる",
+                kind="recovery", task_id=e["task_id"]))
+            continue
         if e["status"] in ("intent", "unknown"):
             approvals.append(ApprovalCard(
                 approval_id=f"effect:{e['effect_key'][:12]}",
@@ -393,20 +459,51 @@ def dashboard_from_ledger(db_path: str | Path, night_results=None,
                 risk="再実行せず受領照合で確定させる",
                 kind="reconcile", task_id=e["task_id"]))
     warnings = [] if snap["chain_ok"] else ["ledger_chain_broken"]
+    # 実際に比較するスナップショットにも空入力検査を適用する (R09)。
+    # タスク行が0件なのに効果・イベントがある台帳を「0件で正常」にしない。
+    if not snap["tasks"] and (snap["effects"] or snap["events"]):
+        warnings.append("no_task_rows: 効果・イベントがあるのにタスク行を読めない")
     dashboard = build_dashboard(tasks=items, approvals=approvals,
                                 night_results=night_results,
                                 running_loops=loops,
                                 disabled_domains=disabled_domains,
+                                stop_reasons=stop_reasons,
+                                proposals=proposals,
                                 warnings=warnings)
     dashboard["source"] = {"kind": "ledger", "path": Path(db_path).name,
                            "task_count": len(items), "warnings": warnings,
                            "redactions": redactions,
                            "chain_ok": snap["chain_ok"],
+                           "quarantined": bool(warnings),
                            "revision": snap["revision"]}
     return dashboard
 
 
+def _stop_from_killswitch(killswitch_dir) -> tuple[list[str], list[str]]:
+    """共通の停止窓口 (KillSwitch) から (停止中の分野, 停止理由) を作る。
+    全体停止・破損・読めない場合は全分野を停止扱いにし、理由を先頭に出す。"""
+    from ..safety.killswitch import KillSwitch
+    summary = KillSwitch(killswitch_dir).summary()
+    domains: list[str] = []
+    reasons: list[str] = []
+    if summary["all"]:
+        domains = list(DOMAIN_IDS)
+    else:
+        domains = [d for d in summary["domains"] if d in DOMAIN_IDS]
+    if summary["all"] or summary["domains"] or summary["skills"] \
+            or summary["unreadable"]:
+        text = summary["reason"] or "理由の記録なし"
+        if summary["unreadable"]:
+            text = "停止情報を読めないため全体停止として扱います: " + text
+        reasons.append(text)
+    return domains, reasons
+
+
 def _next_steps(dashboard: dict) -> list[str]:
+    # 解析警告のあるキューは自動処理へ回さない (読取不能・件数不一致を0件正常にしない)
+    if dashboard.get("source", {}).get("quarantined"):
+        return ["⚠️キューに解析警告があるため、次工程の自動提案を保留します"
+                "（警告を確認してください）"]
     steps = []
     for tab in dashboard["tabs"]:
         for t in tab["tasks"]:
@@ -427,7 +524,10 @@ def generate_live_outputs(queue_path: str | Path | None = None,
                           date_label: str = "",
                           ledger_db: str | Path | None = None,
                           night_results=None,
-                          disabled_domains=None) -> dict:
+                          disabled_domains=None,
+                          killswitch_dir: str | Path | None = None,
+                          domain_config: str | Path | None = None,
+                          domain_inputs: dict | None = None) -> dict:
     """一覧HTML/JSON＋朝・夜ダイジェストを生成する（送信しない）。
 
     出力先が Public Core（agent_large/）内なら実データ混入防止のため拒否する。
@@ -435,13 +535,37 @@ def generate_live_outputs(queue_path: str | Path | None = None,
     out = Path(out_dir).resolve()
     if out == CORE_DIR or CORE_DIR in out.parents:
         raise ValueError(f"実データ生成物を Public Core 内へ出さない: {out}")
+    stop_reasons: list[str] = []
+    if killswitch_dir is not None:
+        stop_domains, stop_reasons = _stop_from_killswitch(killswitch_dir)
+        disabled_domains = sorted(set(disabled_domains or []) | set(stop_domains))
+    # 実設定 (config/domains.local.json) の閾値で作った分野提案を表示に載せる
+    proposals = None
+    config_labels = None
+    if domain_config is not None:
+        # 設定は1回だけ読み、表示名 (label) と提案の両方に同じ検証済み設定を使う (R14)。
+        from ..domains.config_loader import load_domain_config
+        cfg = load_domain_config(domain_config)
+        config_labels = dict(cfg.labels)
+        if domain_inputs is not None:
+            from ..domains.pipeline import (propose_from_config,
+                                            proposals_for_display)
+            proposals = proposals_for_display(
+                propose_from_config(cfg, domain_inputs))
+    elif domain_inputs is not None:
+        raise ValueError("分野入力には分野設定 (--domain-config) が必要です")
+    # 一覧・JSON・朝夜ダイジェストはすべてこの1つの dashboard (=1回の読取) から作る
     if ledger_db:
         dashboard = dashboard_from_ledger(ledger_db, night_results,
-                                          disabled_domains)
+                                          disabled_domains, stop_reasons,
+                                          proposals=proposals)
     else:
         dashboard = dashboard_from_queue(
             DEFAULT_QUEUE if queue_path is None else queue_path,
-            night_results, disabled_domains)
+            night_results, disabled_domains, stop_reasons, proposals)
+    if config_labels:
+        from .dashboard import apply_domain_labels
+        apply_domain_labels(dashboard, config_labels)
     out.mkdir(parents=True, exist_ok=True)
     files = {
         "dashboard_html": out / "dashboard.html",
@@ -449,14 +573,23 @@ def generate_live_outputs(queue_path: str | Path | None = None,
         "digest_morning": out / "digest-morning.md",
         "digest_evening": out / "digest-evening.md",
     }
-    files["dashboard_html"].write_text(render_html(dashboard), encoding="utf-8")
-    files["dashboard_json"].write_text(
-        json.dumps(dashboard, ensure_ascii=False, indent=2), encoding="utf-8")
     steps = _next_steps(dashboard)
+    payloads = {
+        "dashboard.html": render_html(dashboard).encode("utf-8"),
+        "dashboard.json": json.dumps(dashboard, ensure_ascii=False,
+                                     indent=2).encode("utf-8"),
+    }
     for kind, key in (("morning", "digest_morning"), ("evening", "digest_evening")):
-        files[key].write_text(
-            build_digest(dashboard, kind, date_label, next_steps=steps) + "\n",
-            encoding="utf-8")
+        payloads[files[key].name] = (
+            build_digest(dashboard, kind, date_label, next_steps=steps)
+            + "\n").encode("utf-8")
+    # 一式を作業用に生成・検証してから置換する。途中失敗で新旧が混在しない (R10/R11)
+    from .atomic import pinned_paths, publish_set
+    publish_set(out, payloads)
+    # 返すパスは、確定した版を1回だけ固定した実体パス (複数ファイルを開く間に
+    # 版が変わらない。R10)。公開パス out/<name> も従来どおり同じ版を指す。
+    pinned = pinned_paths(out, [v.name for v in files.values()])
+    files = {k: Path(pinned[v.name]) for k, v in files.items()}
     return {"files": {k: str(v) for k, v in files.items()},
             "source": dashboard["source"],
             "overview_counts": dashboard["overview"]["counts"],
@@ -472,9 +605,33 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ledger-db", default=None, help="指定時は台帳DBを出典にする")
     ap.add_argument("--out", default=str(DEFAULT_OUT))
     ap.add_argument("--date-label", default="")
+    ap.add_argument("--killswitch-dir", default=None,
+                    help="停止情報の置き場。指定すると停止理由を朝報の先頭に出す")
+    ap.add_argument("--domain-config", default=None,
+                    help="分野設定JSON (config/domains.local.json 等)。表示名と閾値に使う")
+    ap.add_argument("--domain-inputs", default=None,
+                    help="分野別の生入力JSON ({分野ID: {...}})。--domain-config と併用")
     args = ap.parse_args(argv)
-    result = generate_live_outputs(args.queue, args.out, args.date_label,
-                                   ledger_db=args.ledger_db)
+    domain_inputs = None
+    if args.domain_inputs is not None:
+        try:
+            with open(args.domain_inputs, encoding="utf-8") as fh:
+                domain_inputs = json.load(fh)
+        except (OSError, ValueError) as exc:
+            print(f"分野入力を読めません: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(domain_inputs, dict):
+            print("分野入力はJSONオブジェクトで指定してください", file=sys.stderr)
+            return 2
+    try:
+        result = generate_live_outputs(args.queue, args.out, args.date_label,
+                                       ledger_db=args.ledger_db,
+                                       killswitch_dir=args.killswitch_dir,
+                                       domain_config=args.domain_config,
+                                       domain_inputs=domain_inputs)
+    except ValueError as exc:
+        print(f"生成できません: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 

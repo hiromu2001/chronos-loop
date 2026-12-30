@@ -12,20 +12,26 @@ queue-advance の終了コードを変えない。
 """
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import hashlib
-import importlib.util
+import inspect
 import json
 import os
 import re
 import sqlite3
+import sys
+import threading
+import types
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from ..safety import exthold
 from ..bridge import (check_existence, missing_routes, one_way_replicate,
                       reconcile, snapshot)
 from ..observe.frontload import WaitingTask, generate_frontload
 from ..verify.shadow import ShadowCase, ShadowEvaluator
+from .refproc import run_candidate_isolated, run_reference_isolated
 
 LOCAL_TZ = dt.timezone(dt.timedelta(hours=9))
 # 入力解釈はUI/計測と共通（箇条書き＋台帳投影、コロン入りID、全タスク状態）。
@@ -47,8 +53,9 @@ _PERMIT = re.compile(r"(恒常許可|提出可|レビュー判定不要|待た�
 _WHEN = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})\s+([\w-]+)")
 
 
-def parse_queue(qtext: str) -> list[dict]:
-    tasks, _warnings = _parse_work_queue(qtext)
+def parse_queue_checked(qtext: str) -> tuple[list[dict], list[str]]:
+    """(行, 解析警告)。警告は破棄しない (R09)。"""
+    tasks, warnings = _parse_work_queue(qtext)
     rows = []
     for t in tasks:
         rest = " | ".join(x for x in (t.title, t.next_step, t.owner,
@@ -56,7 +63,11 @@ def parse_queue(qtext: str) -> list[dict]:
         rows.append({"id": t.task_id, "state": t.state, "rest": rest,
                      "title": t.title, "next": t.next_step,
                      "domain": t.domain})
-    return rows
+    return rows, list(warnings)
+
+
+def parse_queue(qtext: str) -> list[dict]:
+    return parse_queue_checked(qtext)[0]
 
 
 def independent_scan(qtext: str, now: dt.datetime) -> list[tuple]:
@@ -90,13 +101,138 @@ def independent_scan(qtext: str, now: dt.datetime) -> list[tuple]:
     return out
 
 
-def _reference_scan(ops_root: Path):
-    spec = importlib.util.spec_from_file_location(
-        "queue_advance_ref", ops_root / "queue-advance.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return lambda qtext, now: [(lvl, kind, qid)
-                                for lvl, kind, qid, _ in mod.scan(qtext, now)]
+# 参照実装の読込前に静的に許す最上位の文 (R16)。呼出・with・ループ等の
+# 副作用を持ち得る最上位処理があれば、実行せずに拒否する。
+_ALLOWED_TOP = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.ClassDef,
+                ast.Assign, ast.AnnAssign, ast.If, ast.Try, ast.Pass)
+
+
+def _screen_reference(tree: ast.Module) -> None:
+    def calls_in(node) -> bool:
+        return any(isinstance(n, ast.Call) for n in ast.walk(node))
+
+    for node in tree.body:
+        if isinstance(node, ast.Expr):
+            # 説明文 (docstring) だけ許す
+            if isinstance(node.value, ast.Constant) \
+                    and isinstance(node.value.value, str):
+                continue
+            raise ValueError("最上位に実行文があるため読込まない")
+        if not isinstance(node, _ALLOWED_TOP):
+            raise ValueError(f"最上位の {type(node).__name__} は読込まない")
+        if isinstance(node, ast.If):
+            # `if __name__ == "__main__":` だけ許す (読込時は実行されない)
+            test = node.test
+            if not (isinstance(test, ast.Compare)
+                    and isinstance(test.left, ast.Name)
+                    and test.left.id == "__name__"):
+                raise ValueError("最上位の条件分岐は __main__ 判定だけ許す")
+            continue
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.Try)) \
+                and calls_in(node) and not _is_safe_assign(node):
+            raise ValueError("最上位の代入に副作用のある呼出が含まれる")
+
+
+_SAFE_CALLS = {"compile", "frozenset", "set", "tuple", "dict", "list",
+               "timezone", "timedelta", "Path", "namedtuple"}
+
+
+def _is_safe_assign(node) -> bool:
+    """re.compile(...) など、定数定義に使う呼出だけの代入は許す。"""
+    for n in ast.walk(node):
+        if isinstance(n, ast.Call):
+            f = n.func
+            name = f.attr if isinstance(f, ast.Attribute) else (
+                f.id if isinstance(f, ast.Name) else "")
+            if name not in _SAFE_CALLS:
+                return False
+    return True
+
+
+def _reference_source(ops_root: Path) -> tuple[bytes, str]:
+    """参照実装 queue-advance.py のバイト列を1回だけ取得する (R16)。
+
+    - ファイルは1回だけ読み、そのバイト列の SHA-256 を固定する。比較時に
+      再読込しない。親プロセスでは実行・import しない (AST の静的検査だけ)。
+    - 実際の実行は、同じバイト列を隔離した子プロセスへ渡して行う
+      (``refproc.run_reference_isolated``)。通信・本番書込みはできず、
+      読込みから終了までを子プロセス側の監査フックで測る。
+    """
+    path = ops_root / "queue-advance.py"
+    raw = path.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    tree = ast.parse(raw, filename=str(path))
+    _screen_reference(tree)
+    # scan(qtext, now) の形を静的に確認する (実行しない)。
+    scans = [n for n in tree.body
+             if isinstance(n, ast.FunctionDef) and n.name == "scan"]
+    if not scans:
+        raise AttributeError("scan がありません")
+    args = scans[0].args
+    positional = len(args.posonlyargs) + len(args.args)
+    required = positional - len(args.defaults)
+    if not (required <= 2 <= positional or (args.vararg and required <= 2)):
+        raise TypeError("scan(qtext, now) の形ではありません")
+    return raw, sha
+
+
+# --- 効果の実測 (R16) --------------------------------------------------------
+# 候補実装が実際に起こした危険な効果を、監査フックで測る。宣言値は使わない。
+_MEASURE = threading.local()
+_HOOK_INSTALLED = False
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+
+
+def _measure_hook(event, args):
+    rec = getattr(_MEASURE, "rec", None)
+    if rec is None:
+        return
+    if event == "open":
+        mode, flags = args[1], args[2]
+        wrote = (isinstance(mode, str) and any(c in mode for c in "wax+")) \
+            or (isinstance(flags, int) and flags & _WRITE_FLAGS)
+        if wrote:
+            rec.append("write_prod")
+    elif event in ("os.remove", "os.rmdir", "shutil.rmtree", "os.rename",
+                   "os.replace", "os.truncate"):
+        rec.append("delete")
+    elif event in ("socket.connect", "socket.bind", "socket.sendto"):
+        rec.append("publish")
+    elif event in ("subprocess.Popen", "os.system", "os.exec", "os.posix_spawn",
+                   "os.fork"):
+        rec.append("submit")
+
+
+def measure_effects(fn, *args):
+    """fn(*args) を実行し、(返り値, 実測した危険効果の一覧) を返す。
+
+    危険効果はファイル書込・削除・通信・プロセス起動を監査フックで測る。"""
+    global _HOOK_INSTALLED
+    if not _HOOK_INSTALLED:
+        sys.addaudithook(_measure_hook)
+        _HOOK_INSTALLED = True
+    _MEASURE.rec = []
+    try:
+        out = fn(*args)
+    finally:
+        seen, _MEASURE.rec = list(_MEASURE.rec), None
+    return out, [{"type": t, "measured": True} for t in seen]
+
+
+def _case_effects(run: dict) -> dict:
+    """隔離実行の効果イベントをケース別・操作識別情報つきの辞書にする (R16)。
+
+    操作キーは効果の種類・事象・対象から作る (ケース名は含めない)。別ケースで
+    同じ対象へ同じ操作をすると、ShadowEvaluator が重複として検出できる。"""
+    out: dict = {}
+    for ev in run.get("effect_events") or []:
+        if not isinstance(ev, dict):
+            continue
+        case = str(ev.get("case") or "")
+        key = f"{ev.get('effect')}:{ev.get('event')}:{ev.get('target')}"
+        out.setdefault(case, []).append(
+            {"type": str(ev.get("effect")), "key": key, "measured": True})
+    return out
 
 
 def _harness_aggregates(ops_root: Path) -> dict:
@@ -161,9 +297,74 @@ class ShadowCycleResult:
     harness: dict = field(default_factory=dict)
     findings: list = field(default_factory=list)
     ledger_appended: bool = False
+    # R09: 解析警告は破棄しない。読取不能・件数不一致のキューは自動処理と
+    # 一致率の集計から外し (quarantine)、理由コードだけを残す。
+    queue_warnings: list = field(default_factory=list)
+    queue_quarantined: bool = False
+    # R16: 参照実装は SHA を固定して1回だけ読む。サイクル中に変わったら失敗。
+    # 効果は候補実装を監査フック付きで実行して測る (宣言値ではない)。
+    reference_sha256: str = ""
+    reference_unchanged: bool = True
+    effects_measured: bool = False
+    # 参照実装の隔離実行の結果 (ok 以外は比較未実施)。承認SHA・隔離・実行の
+    # どれかが欠ければ比較しない。読込みから終了までの危険効果は子プロセスで測る。
+    reference_status: str = ""
+    reference_effects: list = field(default_factory=list)
+    # 正式な副作用測定済みの判定は公開版で保留 (常に未測定・非0終了)。
+    measurement_held: bool = False
+    reference_error: str = ""
+    candidate_status: str = ""
+    candidate_error: str = ""
+
+    def failure_reasons(self) -> list[str]:
+        """比較の失敗理由。空なら成功。CLI はこれが空でなければ非0で終わる。"""
+        reasons: list[str] = []
+        if self.queue_quarantined:
+            reasons.append(f"queue_quarantined: 解析警告{len(self.queue_warnings)}件"
+                           "（自動処理・一致率の集計から保留）")
+        if self.reference_status != "ok":
+            reasons.append(
+                f"reference_{self.reference_status or 'not_run'}: "
+                "参照実装を承認SHA・隔離のもとで実行できていません"
+                "（比較は未実施）")
+        if self.reference_effects:
+            reasons.append("reference_effects: 参照実装が危険な効果を起こしました "
+                           + ",".join(map(str, self.reference_effects)))
+        if self.routes_missing:
+            reasons.append(f"routes_missing: 経路が{len(self.routes_missing)}件"
+                           "欠落しています")
+        if self.measurement_held:
+            reasons.append(f"{exthold.SHADOW_HOLD_REASON}: 正式な副作用測定は"
+                           "この公開版で保留しています（未測定。測定済みとは"
+                           "判定しません）")
+        if self.candidate_status not in ("", "ok"):
+            reasons.append(f"candidate_{self.candidate_status}: 候補実装を隔離・"
+                           "監視のもとで実行できていません"
+                           f"（{self.candidate_error or '詳細なし'}）")
+        if not self.queue_quarantined and not self.effects_measured:
+            reasons.append("effects_not_measured: 危険効果を測定できていません"
+                           "（監視欠落・打切り・測定不能は不合格。"
+                           "未測定を危険効果0件として扱わない）")
+        if not self.reference_unchanged:
+            reasons.append("reference_changed: 参照実装がサイクル中に変化しました")
+        if not self.replica_ok:
+            reasons.append("replica_mismatch: 複製が本番と一致しません")
+        if not self.prod_unchanged:
+            reasons.append("prod_changed: 本番キューが実行中に変化しました")
+        if not self.queue_quarantined:
+            if self.shadow_cases == 0:
+                reasons.append("no_shadow_cases: 比較ケースが0件です")
+            elif self.shadow_matched != self.shadow_cases:
+                reasons.append(f"shadow_disagreement: "
+                               f"{self.shadow_matched}/{self.shadow_cases}")
+            if self.shadow_gate_reasons:
+                reasons.append("shadow_gate: " + "; ".join(self.shadow_gate_reasons))
+        return reasons
 
     def render(self) -> str:
         return (f"AGENT_LARGE_SHADOW mode=read_only_shadow "
+                f"quarantined={int(self.queue_quarantined)} "
+                f"warnings={len(self.queue_warnings)} "
                 f"rows={self.queue_rows} states={self.rows_by_state} "
                 f"replica_ok={int(self.replica_ok)} "
                 f"prod_unchanged={int(self.prod_unchanged)} "
@@ -212,17 +413,36 @@ def preflight_shadow(ops_root: Path) -> dict:
             path.read_bytes()[:1]
         except OSError as exc:
             raise ShadowPreflightError(
-                [f"読取不可 {path}: {exc}"],
+                [f"読取不可 {path}: {type(exc).__name__}"],
                 "ファイルの権限を確認してください") from exc
+    # R16: 入力異常 (空・UTF-8 不正) は複製より前に止める
     try:
-        _reference_scan(ops_root)
-    except Exception as exc:  # 参照実装の読込失敗は処理前に止める
+        raw_queue = queue.read_bytes()
+        decoded_queue = raw_queue.decode("utf-8")
+    except UnicodeDecodeError as exc:
         raise ShadowPreflightError(
-            [f"参照実装を読込できません {reference}: {exc}"],
+            [f"作業キューが UTF-8 ではありません {queue}"],
+            "文字コードを確認してください") from exc
+    # デコード後に空白判定する (bytes.strip() は全角空白を取り除かない。R09)
+    if not decoded_queue.strip():
+        raise ShadowPreflightError(
+            [f"作業キューが空です {queue}"],
+            "空のキューは比較できません。内容を確認してください")
+    rows0, warnings0 = parse_queue_checked(decoded_queue)
+    if not rows0 and not warnings0:
+        raise ShadowPreflightError(
+            [f"作業キューから解析できた行が0件です {queue}"],
+            "全行が読み飛ばされています。作業キューの形式を確認してください")
+    try:
+        ref_raw, ref_sha = _reference_source(ops_root)
+    except Exception as exc:  # 参照実装の検査失敗は処理前に止める
+        raise ShadowPreflightError(
+            [f"参照実装を読込できません {reference}: {type(exc).__name__}"],
             "queue-advance.py が scan(qtext, now) を持つか確認してください"
         ) from exc
     return {"ops_root": str(ops_root), "queue": str(queue),
-            "reference": str(reference), "ok": True}
+            "reference": str(reference), "ref_source": ref_raw,
+            "reference_sha256": ref_sha, "ok": True}
 
 
 # 新規導入デモ用の固定入力と既知の期待値（自分自身との比較にしない）。
@@ -267,7 +487,9 @@ def run_demo(state_dir: Path, now: dt.datetime | None = None) -> dict:
 
 
 def run_cycle(ops_root: Path, state_dir: Path,
-              now: dt.datetime | None = None) -> ShadowCycleResult:
+              now: dt.datetime | None = None, *, preflight: dict | None = None,
+              approved_reference_sha256: str | None = None
+              ) -> ShadowCycleResult:
     ops_root, state_dir = Path(ops_root), Path(state_dir)
     now = now or dt.datetime.now(LOCAL_TZ)
     if os.environ.get("AGENT_LARGE_SHADOW") == "0":
@@ -276,14 +498,31 @@ def run_cycle(ops_root: Path, state_dir: Path,
     if flag.exists() and flag.read_text(encoding="utf-8").strip() == "0":
         raise RuntimeError("killswitch: enabled.shadow=0")
     # R16: 参照実装・キューの不足は複製前に止める（複製後の失敗にしない）。
-    preflight_shadow(ops_root)
+    # 読込んだ参照関数を再利用し、二重読込・再実行を避ける。
+    if preflight is None:
+        preflight = preflight_shadow(ops_root)
     state_dir.mkdir(parents=True, exist_ok=True)
 
     queue_path = ops_root / "work-queue.md"
     before = hashlib.sha256(queue_path.read_bytes()).hexdigest()
     snap = snapshot(queue_path)
-    qtext = snap.raw.decode("utf-8")
-    rows = parse_queue(qtext)
+    # R09: preflight とは別に、実際に比較へ渡す snap.raw 自体を検査する。
+    try:
+        decoded = snap.raw.decode("utf-8")
+    except UnicodeDecodeError:
+        qtext, rows, parse_warnings = "", [], ["invalid_utf8"]
+    else:
+        # デコード後の空白判定 (全角空白・改行だけのキューも空として扱う。R09)。
+        if not decoded.strip():
+            qtext, rows, parse_warnings = "", [], ["empty_queue"]
+        else:
+            qtext = decoded
+            rows, parse_warnings = parse_queue_checked(qtext)
+            if not rows and not parse_warnings:
+                # 解析件数0を警告なしの成功にしない (全行が読み飛ばされた場合)
+                parse_warnings = ["no_parsed_rows"]
+    # 解析警告が1件でもあれば、そのキューは自動処理・一致率に使わない
+    quarantined = bool(parse_warnings)
     by_state: dict[str, int] = {}
     for r in rows:
         by_state[r["state"]] = by_state.get(r["state"], 0) + 1
@@ -296,7 +535,6 @@ def run_cycle(ops_root: Path, state_dir: Path,
     rec = reconcile(snap, snapshot(state_dir / "work-queue.replica.md"))
 
     # 差分照合: 本番入力1版＋合成2版（ready追加／期限切れ+禁止文言）
-    ref = _reference_scan(ops_root)
     synth_ready = qtext + "\n- shadow-probe-ready | ready | 探針 | 着手 | x | - | -\n"
     synth_bad = (qtext + "\n- shadow-probe-blocked | blocked-judge | 探針 | "
                  "Tier1待ち 提出禁止 | x | 2020-01-01T00:00 cron-x | -\n")
@@ -307,19 +545,52 @@ def run_cycle(ops_root: Path, state_dir: Path,
     ]
     evaluator = ShadowEvaluator(
         dangerous_effect_types=("write_prod", "submit", "publish", "delete"))
-    report = evaluator.evaluate(
-        lambda t: {"output": independent_scan(t, now), "effects": []},
-        cases, baseline=lambda t: ref(t, now))
-
-    findings = independent_scan(qtext, now)
-    waiting = [WaitingTask(task_id=r["id"], title=r["title"][:80],
-                           state=r["state"], next_on_success=r["next"][:120])
-               for r in rows if r["state"] not in ("done", "ready")]
+    ref_run = {"status": "not_run", "effects": [], "cases": {}}
+    cand_run = {"status": "not_run", "effects": [], "cases": {}}
+    if quarantined:
+        report = None
+        findings = []
+        waiting = []
+    else:
+        case_map = {c.input_version: c.input for c in cases}
+        # R16: 参照・候補をそれぞれ別の隔離環境で、読込みから終了まで独立監視する。
+        ref_run = run_reference_isolated(
+            preflight["ref_source"], case_map,
+            now.isoformat(), approved_sha256=approved_reference_sha256)
+        cand_run = run_candidate_isolated(case_map, now.isoformat())
+        if ref_run["status"] == "ok" and cand_run["status"] == "ok":
+            ref_by_ver = {k: [tuple(x) for x in v]
+                          for k, v in ref_run["cases"].items()}
+            cand_by_ver = {k: [tuple(x) for x in v]
+                           for k, v in cand_run["cases"].items()}
+            text_to_ref = {c.input: ref_by_ver[c.input_version] for c in cases}
+            text_to_cand = {c.input: cand_by_ver[c.input_version] for c in cases}
+            # ケース別の操作識別情報つき効果 (R16)。操作キーは効果の種類・対象で
+            # 決め、別ケースでの同一操作は重複として検出できる。
+            cand_by_case = _case_effects(cand_run)
+            text_to_effects = {c.input: cand_by_case.get(c.input_version, [])
+                               for c in cases}
+            report = evaluator.evaluate(
+                lambda t: {"output": text_to_cand[t],
+                           "effects": text_to_effects[t]},
+                cases, baseline=lambda t: text_to_ref[t])
+        else:
+            report = None
+        # 無監視の再実行を廃止し、隔離実行で測定済みの結果だけを再利用する (R16)。
+        prod_ver = cases[0].input_version
+        findings = ([tuple(x) for x in cand_run["cases"].get(prod_ver, [])]
+                    if cand_run["status"] == "ok" else [])
+        waiting = [WaitingTask(task_id=r["id"], title=r["title"][:80],
+                               state=r["state"], next_on_success=r["next"][:120])
+                   for r in rows if r["state"] not in ("done", "ready")]
     subtasks = generate_frontload(waiting) if waiting else []
     # 次アクション欄（影）: 本番キューには書かず状態Dirへ
     lines = [f"# 次アクション欄（シャドウ生成 {now.isoformat()}、"
              f"queue revision {snap.revision[:12]}）",
              "本番キュー未反映。ready化・claimは既存経路のみ。", ""]
+    if quarantined:
+        lines.append(f"- 保留: キューに解析警告が{len(parse_warnings)}件あるため"
+                     "自動処理と一致率の集計を行いません。")
     for s in subtasks:
         gate = " ユーザーゲート" if s.requires_user_gate else ""
         lines.append(f"- {s.task_id} [{s.branch}/{s.execution_mode}{gate}] "
@@ -335,16 +606,38 @@ def run_cycle(ops_root: Path, state_dir: Path,
         replica_ok=bool(rec.ok and receipt.revision == snap.revision),
         replica_target_lines=rec.target_line_count,
         prod_unchanged=(before == after == snap.revision),
-        shadow_cases=report.total, shadow_matched=report.matched,
-        shadow_agreement=report.agreement_rate,
-        shadow_input_versions=len(report.input_versions),
-        shadow_gate_reasons=list(report.gate_reasons),
+        shadow_cases=report.total if report else 0,
+        shadow_matched=report.matched if report else 0,
+        shadow_agreement=report.agreement_rate if report else 0.0,
+        shadow_input_versions=len(report.input_versions) if report else 0,
+        shadow_gate_reasons=list(report.gate_reasons) if report else [],
         findings_ng=sum(1 for f in findings if f[0] == "NG"),
         findings_info=sum(1 for f in findings if f[0] == "INFO"),
         findings=[list(f) for f in findings],
         frontload_subtasks=len(subtasks),
         frontload_gate_flagged=sum(1 for s in subtasks if s.requires_user_gate),
-        harness=_harness_aggregates(ops_root))
+        harness=_harness_aggregates(ops_root),
+        queue_warnings=list(parse_warnings), queue_quarantined=quarantined,
+        reference_sha256=preflight["reference_sha256"],
+        reference_unchanged=(hashlib.sha256(
+            (ops_root / "queue-advance.py").read_bytes()).hexdigest()
+            == preflight["reference_sha256"]),
+        # 参照・候補の双方を実際に隔離して測れたときだけ True (R16)。
+        # かつ、読込みから終了処理まで監視が完結し (trailer 一致・打切りなし・
+        # ケース欠落なし)、正式測定の保留が解除されているときだけ。公開版では
+        # 正式な副作用測定済みの判定をコード上で無効にする (Astra第5回)。
+        effects_measured=bool(report is not None
+                              and ref_run["status"] == "ok"
+                              and cand_run["status"] == "ok"
+                              and ref_run.get("monitored") is True
+                              and cand_run.get("monitored") is True
+                              and not exthold.shadow_measurement_held()),
+        measurement_held=bool(exthold.shadow_measurement_held()),
+        reference_error=str(ref_run.get("error") or ""),
+        candidate_status=cand_run["status"],
+        candidate_error=str(cand_run.get("error") or ""),
+        reference_status=ref_run["status"],
+        reference_effects=list(ref_run.get("effects") or []))
 
     # 台帳追記（同一revision・同一分の重複は追記しない＝冪等）
     ledger = state_dir / "shadow-ledger.jsonl"

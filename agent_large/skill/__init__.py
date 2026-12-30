@@ -1,11 +1,11 @@
 """SKL-01〜03 GitHubスキル審査。Public Core: 個人情報なし。
 本番自動導入はしない。取得段/実行段分離 (事前レビュー修正J)。"""
 from __future__ import annotations
-import ast, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
+import ast, dataclasses, hashlib, hmac, json, os, re, secrets, shutil, subprocess, sys, tempfile, time
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
-from ..contracts.types import GATE_ALLOW, GATE_HOLD, GATE_DENY, sha256_hex
+from ..contracts.types import GATE_ALLOW, GATE_HOLD, GATE_DENY, canonical, sha256_hex
 
 # ---------- SKL-01 候補台帳・探索クエリ ----------
 @dataclass
@@ -340,10 +340,60 @@ def probe_isolation(timeout=10) -> dict:
                       + (res.stderr or "不明な理由")[:200]
                       + "。外部スキルは無効です（ローカルコアは利用できます）"}
 
-@dataclass
+_ISSUER = object()  # SandboxTester が作った結果だけが持つ印 (手作りの合格結果を弾く)
+
+def is_real_isolation(isolation: str) -> bool:
+    """実隔離 (user+net+pid の名前空間) が成立した結果か。格下げ表記は不可。"""
+    return isinstance(isolation, str) and isolation.startswith("bwrap-unshare-") \
+        and "net" in isolation
+
+def bundle_digest(files: dict) -> str:
+    """外部スキルソース一式 (相対パス -> 内容) の正規化 SHA-256 (P0-09)。"""
+    items = sorted((str(p), sha256_hex(s.encode("utf-8") if isinstance(s, str) else bytes(s)))
+                   for p, s in (files or {}).items())
+    return sha256_hex(canonical(items))
+
+
+@dataclass(frozen=True)
 class SandboxResult:
+    """隔離試験の結果。変更不能 (承認後に結果・SHAを書き換えさせない。P0-09)。
+    候補SHAは試験の実行時に呼出側が渡し、後から代入できない。"""
     passed: bool; stdout: str = ""; stderr: str = ""; returncode: int = -1
     isolation: str = ""; duration_sec: float = 0.0; side_effects: tuple = ()
+    bundle_sha256: str = ""
+    candidate_sha: str = ""
+    issuer: object = field(default=None, repr=False, compare=False)
+    # 発行時の封印 (PRE-C05)。dataclasses.replace で candidate_sha /
+    # bundle_sha256 等を差し替えても封印が一致せず承認に使えない。
+    seal: str = field(default="", repr=False, compare=False)
+
+
+_SEAL_KEY = secrets.token_bytes(32)
+
+
+def _sandbox_seal_payload(sb: "SandboxResult") -> bytes:
+    return canonical({
+        "passed": bool(sb.passed), "stdout": sb.stdout, "stderr": sb.stderr,
+        "returncode": sb.returncode, "isolation": sb.isolation,
+        "duration_sec": sb.duration_sec,
+        "side_effects": sorted(sb.side_effects),
+        "bundle_sha256": sb.bundle_sha256,
+        "candidate_sha": sb.candidate_sha})
+
+
+def _seal_sandbox(sb: "SandboxResult") -> "SandboxResult":
+    seal = hmac.new(_SEAL_KEY, _sandbox_seal_payload(sb),
+                    hashlib.sha256).hexdigest()
+    return dataclasses.replace(sb, seal=seal)
+
+
+def _sandbox_seal_ok(sb) -> bool:
+    seal = getattr(sb, "seal", "")
+    if not seal:
+        return False
+    expected = hmac.new(_SEAL_KEY, _sandbox_seal_payload(sb),
+                        hashlib.sha256).hexdigest()
+    return hmac.compare_digest(str(seal), expected)
 
 class SandboxTester:
     """審査ALLOWの架空スキルのみ、一時ディレクトリ＋架空データで実行。
@@ -351,14 +401,27 @@ class SandboxTester:
     def __init__(self, timeout=10):
         self.timeout = timeout
     def run(self, source: str, audit: AuditReport, fictitious_input: str = "",
-            require_isolation: bool = False) -> SandboxResult:
-        # require_isolation=True (外部コード用): bwrap+netns遮断が成立しない
-        # 場合は格下げ実行せず拒否する。格下げは審査済み自作コード専用。
+            require_isolation: bool = True, *,
+            candidate_sha: str = "") -> SandboxResult:
+        res = self._run(source, audit, fictitious_input, require_isolation)
+        if candidate_sha:
+            res = dataclasses.replace(res, candidate_sha=str(candidate_sha))
+        return _seal_sandbox(res)
+
+    def _run(self, source: str, audit: AuditReport, fictitious_input: str = "",
+             require_isolation: bool = True) -> SandboxResult:
+        # P0-09: 実隔離 (bwrap + user/net/pid 名前空間) が成立しない場合は
+        # 常に実行拒否する。通常の Python 実行へは格下げしない。
+        # require_isolation=False を渡しても格下げ実行は行わない (互換のため引数だけ残す)。
         if audit.decision != GATE_ALLOW:
             return SandboxResult(False, stderr=f"審査未通過のため実行拒否: {audit.decision}",
-                                 isolation="refused")
+                                 isolation="refused", issuer=_ISSUER)
         if sha256_hex(source.encode()) != audit.source_sha256:
-            return SandboxResult(False, stderr="審査時とソース不一致 (SHA固定違反)", isolation="refused")
+            return SandboxResult(False, stderr="審査時とソース不一致 (SHA固定違反)",
+                                 isolation="refused", issuer=_ISSUER)
+        if not bwrap_available():
+            return SandboxResult(False, stderr="bwrap不在のため実行拒否 (隔離なしの実行は行わない)",
+                                 isolation="refused", issuer=_ISSUER)
         start = time.time()
         with tempfile.TemporaryDirectory(prefix="skl-sandbox-") as td:
             script = Path(td) / "skill.py"
@@ -367,58 +430,49 @@ class SandboxTester:
             before = set(os.listdir(td))
             env = {"PATH": "/usr/bin:/bin", "HOME": td, "TMPDIR": td,
                    "PYTHONDONTWRITEBYTECODE": "1"}  # 認証情報・プロキシ等を渡さない
-            if bwrap_available():
-                # --unshare-user 併用でないと netns の loopback 設定に失敗する
-                # 環境がある (実測)。--proc は userns 下で不可のため外す。
-                cmd = ["bwrap", "--unshare-user", "--unshare-net", "--unshare-pid",
-                       "--unshare-ipc", "--unshare-uts", "--die-with-parent",
-                       "--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib",
-                       "--ro-bind", "/lib64", "/lib64", "--bind", td, td,
-                       "--dev", "/dev", "--chdir", td,
-                       "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
-                       "--setenv", "HOME", td,
-                       sys.executable, "-I", str(script)]
-                isolation = "bwrap-unshare-user+net+pid"
-            elif require_isolation:
-                return SandboxResult(False, stderr="bwrap不在のため外部コード実行拒否",
-                                     isolation="refused")
-            else:
-                cmd = [sys.executable, "-I", str(script)]
-                isolation = "tmpdir-only(no-bwrap)"
+            # --unshare-user 併用でないと netns の loopback 設定に失敗する
+            # 環境がある (実測)。--proc は userns 下で不可のため外す。
+            cmd = ["bwrap", "--unshare-user", "--unshare-net", "--unshare-pid",
+                   "--unshare-ipc", "--unshare-uts", "--die-with-parent",
+                   "--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib",
+                   "--ro-bind", "/lib64", "/lib64", "--bind", td, td,
+                   "--dev", "/dev", "--chdir", td,
+                   "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+                   "--setenv", "HOME", td,
+                   sys.executable, "-I", str(script)]
+            isolation = "bwrap-unshare-user+net+pid"
             try:
                 p = subprocess.run(cmd, cwd=td, env=env, capture_output=True,
                                    text=True, timeout=self.timeout)
-                rc, out, err = p.returncode, p.stdout, p.stderr
-                if rc != 0 and err.startswith("bwrap:"):
-                    if require_isolation:
-                        return SandboxResult(
-                            False, stderr=f"bwrap隔離不成立のため実行拒否: {err[:200]}",
-                            isolation="refused",
-                            duration_sec=round(time.time() - start, 3))
-                    # bwrap自体がこの環境で使えない場合のみ格下げ (自作コード専用)
-                    isolation = "bwrap-no-netns(netns-unavailable)"
-                    cmd2 = [c for c in cmd if c not in
-                            ("--unshare-net", "--unshare-pid", "--unshare-user",
-                             "--unshare-ipc", "--unshare-uts")]
-                    p = subprocess.run(cmd2, cwd=td, env=env, capture_output=True,
-                                       text=True, timeout=self.timeout)
-                    rc, out, err = p.returncode, p.stdout, p.stderr
-                    if rc != 0 and err.startswith("bwrap:"):
-                        isolation = "tmpdir-only(bwrap-unavailable)"
-                        p = subprocess.run([sys.executable, "-I", str(script)], cwd=td,
-                                           env=env, capture_output=True, text=True,
-                                           timeout=self.timeout)
-                        rc, out, err = p.returncode, p.stdout, p.stderr
             except subprocess.TimeoutExpired:
                 return SandboxResult(False, stderr="timeout", isolation=isolation,
-                                     duration_sec=time.time() - start)
+                                     duration_sec=time.time() - start, issuer=_ISSUER)
+            rc, out, err = p.returncode, p.stdout, p.stderr
+            if rc != 0 and err.startswith("bwrap:"):
+                return SandboxResult(
+                    False, stderr=f"bwrap隔離不成立のため実行拒否: {err[:200]}",
+                    isolation="refused",
+                    duration_sec=round(time.time() - start, 3), issuer=_ISSUER)
             after = set(os.listdir(td))
             effects = tuple(sorted(after - before))
             return SandboxResult(rc == 0, out[:4000], err[:4000], rc, isolation,
-                                 round(time.time() - start, 3), effects)
+                                 round(time.time() - start, 3), effects,
+                                 bundle_sha256=bundle_digest({"skill.py": source}),
+                                 issuer=_ISSUER)
 
     def run_files(self, files: dict, harness: str, audits: dict,
-                  harness_audit: AuditReport) -> SandboxResult:
+                  harness_audit: AuditReport, *,
+                  candidate_sha: str = "") -> SandboxResult:
+        res = self._run_files(files, harness, audits, harness_audit)
+        changes = {"issuer": _ISSUER}
+        if candidate_sha:
+            changes["candidate_sha"] = str(candidate_sha)
+        if not res.bundle_sha256 and files:
+            changes["bundle_sha256"] = bundle_digest(files)
+        return _seal_sandbox(dataclasses.replace(res, **changes))
+
+    def _run_files(self, files: dict, harness: str, audits: dict,
+                   harness_audit: AuditReport) -> SandboxResult:
         """外部スキルbundle (複数ファイル) の隔離試験。全ファイル審査ALLOW＋
         ハッシュ一致＋bwrap netns遮断が必須。1つでも欠ければ実行拒否。
         files: importルート相対パス -> ソース。harnessは架空データのみ。"""
@@ -475,48 +529,310 @@ class SandboxTester:
                                  p.stderr[:4000], p.returncode,
                                  "bwrap-unshare-user+net+pid",
                                  round(time.time() - start, 3),
-                                 tuple(sorted(after - before)))
+                                 tuple(sorted(after - before)),
+                                 bundle_sha256=bundle_digest(files))
+
+def audit_digest(audit: AuditReport, file_audits: dict | None = None) -> str:
+    """監査結果の要約ダイジェスト (判定・ソースSHA・リスク・検出権限)。"""
+    def one(a: AuditReport) -> dict:
+        return {"decision": a.decision, "source_sha256": a.source_sha256,
+                "risk_score": a.risk_score,
+                "permissions": sorted(a.detected_permissions)}
+    return sha256_hex(canonical({
+        "audit": one(audit),
+        "files": {str(p): one(a)
+                  for p, a in sorted((file_audits or {}).items())}}))
+
+
+@dataclass(frozen=True)
+class ApprovedRecord:
+    """承認カード発行時の変更不能な記録 (P0-09)。
+
+    取得元・確定コミット・ソース一式SHA・全ファイルSHA・監査結果・隔離結果を
+    値で固定する。承認と有効化の双方でこの記録と照合し、発行後に呼出側が
+    候補・監査・隔離結果・ソース実体を書き換えても通らない。"""
+    name: str
+    repo: str
+    sha: str
+    bundle_sha256: str
+    audit_sha256: str
+    sandbox_sha256: str
+    license: str
+    isolation: str
+    card_id: str
+    risk_score: int = 0
+    permissions: tuple = ()
+    file_hashes: tuple = ()
+    card_token_hash: str = ""
+
+
+def _sandbox_digest(sb: "SandboxResult") -> str:
+    return sha256_hex(canonical({
+        "passed": bool(sb.passed), "isolation": sb.isolation,
+        "returncode": sb.returncode, "bundle_sha256": sb.bundle_sha256,
+        "candidate_sha": sb.candidate_sha,
+        "side_effects": sorted(sb.side_effects)}))
+
+
+def _bundle_file_hashes(bundle_files: dict) -> dict[str, str]:
+    out = {}
+    for p, content in sorted(bundle_files.items()):
+        data = content if isinstance(content, (bytes, bytearray)) \
+            else str(content).encode("utf-8")
+        out[str(p)] = sha256_hex(data)
+    return out
+
 
 # ---------- SKL-03 承認ゲート・版固定・ロールバック ----------
 class SkillRegistry:
-    """ユーザー承認トークンなしでは有効化拒否。本番自動導入は存在しない。"""
-    def __init__(self, approval_token_hash: str = ""):
-        self._token_hash = approval_token_hash  # ユーザーが設定する承認トークンのsha256
-        self._active = {}    # name -> candidate
+    """個別カードの承認なしでは有効化拒否。本番自動導入は存在しない。
+
+    有効化できるのは、そのカード (card_id) に対して本人が承認した場合だけ
+    (承認トークンのハッシュと承認主体をカードごとに固定する)。全カード共通の
+    承認トークンへのフォールバックは廃止した (Astra第5回 C-6)。
+    ``approval_token_hash`` 引数は旧版互換のため受け取るが、有効化の承認には
+    使わない。
+
+    承認主体 (approver) の境界 (Astra第6回前監査 P1-6): 承認主体の名前は呼出側が
+    渡す文字列で、トークンのハッシュと一緒に固定されるだけでは「本人が承認した」
+    ことの保証にならない。本番の承認として使うホストは ``trusted_approvers`` に
+    承認主体の集合を渡す。指定したときは、その集合に無い主体の承認 (カード発行時の
+    指定・``authorize_card``) を拒否する。指定なし (既定) は隔離試験用で、
+    ``production_ready`` が False になり、承認主体は記録用のラベルにとどまる。"""
+    def __init__(self, approval_token_hash: str = "", *,
+                 trusted_approvers=None):
+        del approval_token_hash  # 共通トークンは使わない (個別カード承認が必須)
+        if trusted_approvers is not None:
+            if isinstance(trusted_approvers, (str, bytes)) \
+                    or not all(isinstance(a, str) and a.strip()
+                               for a in trusted_approvers):
+                raise ValueError("trusted_approvers は空でない文字列の集合")
+            self._trusted_approvers = frozenset(
+                a.strip() for a in trusted_approvers)
+            if not self._trusted_approvers:
+                raise ValueError("trusted_approvers が空")
+        else:
+            self._trusted_approvers = None
+        self._active = {}    # name -> candidate snapshot
         self._history = {}   # name -> [candidate,...] 旧版
-        self._cards = {}
-    def approval_card(self, cand: SkillCandidate, audit: AuditReport, sandbox: SandboxResult) -> dict:
+        self._cards = {}     # name -> (candidate snapshot, ApprovedRecord)
+        self._card_tokens = {}  # card_id -> token_hash (個別カード承認)
+        self._card_approvers = {}  # card_id -> 承認主体
+
+    @property
+    def production_ready(self) -> bool:
+        """承認主体をホスト指定の集合に限っているか (本番の承認に使える境界か)。"""
+        return self._trusted_approvers is not None
+
+    def _check_approver(self, approver: str) -> str:
+        name = str(approver or "").strip()
+        if self._trusted_approvers is not None \
+                and name not in self._trusted_approvers:
+            raise PermissionError("承認主体がホスト指定の承認者ではない")
+        return name
+
+    def approval_card(self, cand: SkillCandidate, audit: AuditReport,
+                      sandbox: SandboxResult, *,
+                      expected_bundle_sha256: str = "",
+                      file_audits: dict | None = None,
+                      bundle_files: dict | None = None,
+                      card_approval_token_hash: str = "",
+                      card_approver: str = "") -> dict:
         if audit.decision != GATE_ALLOW or not sandbox.passed:
             raise PermissionError("審査・隔離試験合格前は承認カードを出さない")
+        # P0-09: file_audits は必須。試験用ハーネスだけで承認カードを出さない。
+        if not file_audits or not isinstance(file_audits, dict):
+            raise PermissionError(
+                "対象全ファイルの監査結果 (file_audits) が必須")
+        for path, fa in file_audits.items():
+            if fa.decision != GATE_ALLOW:
+                raise PermissionError(
+                    f"未通過のファイル監査があるため承認カードを出さない: {path}")
+        # P0-09: 外部由来コードの承認カードは、実隔離で成功した試験結果が必須。
+        # 手作りの結果・格下げ実行・隔離なしの結果ではカードを出さない。
+        if getattr(sandbox, "issuer", None) is not _ISSUER or \
+                not _sandbox_seal_ok(sandbox) or \
+                not is_real_isolation(sandbox.isolation):
+            raise PermissionError(
+                "実隔離で成功した試験結果がないため承認カードを出さない "
+                f"(isolation={sandbox.isolation!r})")
+        # P0-09: 隔離試験した対象と承認候補の SHA / ソース一式 SHA を一致させる。
+        if not sandbox.candidate_sha or sandbox.candidate_sha != cand.sha:
+            raise PermissionError(
+                "隔離試験対象の候補SHAと承認カードの候補SHAが一致しない")
+        if not expected_bundle_sha256 or not sandbox.bundle_sha256 \
+                or sandbox.bundle_sha256 != expected_bundle_sha256:
+            raise PermissionError(
+                "隔離試験したソース一式SHAと承認対象が一致しない")
+        # PRE-C05: 実ファイル一式は必須。監査だけ・ハッシュ申告だけで
+        # 承認カードを出さない。各監査の source_sha256 が実ファイルと
+        # 一致することも照合する (別内容の監査流用を防ぐ)。
+        if not bundle_files or not isinstance(bundle_files, dict):
+            raise PermissionError(
+                "対象ファイル実体一式 (bundle_files) が必須")
+        if set(str(k) for k in bundle_files) != set(
+                str(k) for k in file_audits):
+            raise PermissionError(
+                "file_audits と対象ファイル一式 (bundle_files) の対応が不一致")
+        if bundle_digest(bundle_files) != expected_bundle_sha256:
+            raise PermissionError(
+                "対象ファイル一式 (bundle_files) の SHA と expected_bundle_sha256 が不一致")
+        file_hashes_map = _bundle_file_hashes(bundle_files)
+        for path, digest in file_hashes_map.items():
+            fa = file_audits.get(path)
+            if fa is None or fa.source_sha256 != digest:
+                raise PermissionError(
+                    f"ファイル監査の source_sha256 が実ファイルと不一致: {path}")
+            # 監査結果の自己申告を鵜呑みにせず、実ファイルから再監査して
+            # 判定・リスク・検出権限まで一致を要求する (PRE-C05)。
+            content = bundle_files[path]
+            try:
+                source = content.decode("utf-8") \
+                    if isinstance(content, (bytes, bytearray)) else str(content)
+            except UnicodeDecodeError as exc:
+                raise PermissionError(
+                    f"対象ファイルがUTF-8として読めない: {path}") from exc
+            reaudit = audit_source(source, cand.license,
+                                   cand.declared_permissions)
+            if reaudit.decision != GATE_ALLOW \
+                    or reaudit.source_sha256 != digest \
+                    or reaudit.risk_score != fa.risk_score \
+                    or tuple(sorted(reaudit.detected_permissions)) != \
+                    tuple(sorted(fa.detected_permissions)):
+                raise PermissionError(
+                    f"実ファイルの再監査が提出された監査結果と不一致: {path}")
+        # リスク・権限はハーネスだけでなく実ソース全件の監査結果から算出する (P0-09)
+        risk_score = max(
+            [audit.risk_score] + [fa.risk_score for fa in file_audits.values()],
+            default=0)
+        perms = tuple(sorted(
+            set(audit.detected_permissions)
+            | {p for fa in file_audits.values() for p in fa.detected_permissions}))
+        file_hashes_tuple = tuple(sorted(file_hashes_map.items()))
+        fields = {"name": cand.name, "repo": cand.repo, "sha": cand.sha,
+                  "bundle_sha256": sandbox.bundle_sha256,
+                  "audit_sha256": audit_digest(audit, file_audits),
+                  "sandbox_sha256": _sandbox_digest(sandbox),
+                  "license": cand.license, "isolation": sandbox.isolation,
+                  "risk_score": risk_score, "permissions": list(perms),
+                  "file_hashes": dict(file_hashes_tuple)}
+        card_id = sha256_hex(canonical(fields))
+        token_hash = str(card_approval_token_hash or "")
+        record = ApprovedRecord(
+            card_id=card_id, name=cand.name, repo=cand.repo, sha=cand.sha,
+            bundle_sha256=sandbox.bundle_sha256,
+            audit_sha256=fields["audit_sha256"],
+            sandbox_sha256=fields["sandbox_sha256"],
+            license=cand.license, isolation=sandbox.isolation,
+            risk_score=risk_score, permissions=perms,
+            file_hashes=file_hashes_tuple, card_token_hash=token_hash)
+        if token_hash:
+            if not str(card_approver or "").strip():
+                raise PermissionError("個別カードの承認には承認主体が必須")
+            approver_name = self._check_approver(card_approver)
+            self._card_tokens[card_id] = token_hash
+            self._card_approvers[card_id] = approver_name
         card = {"name": cand.name, "repo": cand.repo, "sha": cand.sha,
-                "license": cand.license, "risk_score": audit.risk_score,
-                "permissions": list(audit.detected_permissions),
+                "bundle_sha256": sandbox.bundle_sha256,
+                "card_id": record.card_id,
+                "audit_sha256": record.audit_sha256,
+                "file_sha256": dict(file_hashes_tuple),
+                "license": cand.license, "risk_score": risk_score,
+                "permissions": list(perms),
                 "expected_burden_reduction_min_per_week": cand.expected_burden_reduction(),
                 "isolation": sandbox.isolation,
                 "rollback": f"registry.rollback({cand.name!r}) で前版/無効へ即時復帰"}
-        self._cards[cand.name] = (cand, audit, sandbox)
+        import copy
+        snap = copy.deepcopy(cand)
+        snap.status = "approved-pending"
+        self._cards[cand.name] = (snap, record)
         cand.status = "approved-pending"
         return card
-    def activate(self, name: str, approval_token: str = "") -> SkillCandidate:
-        if not self._token_hash or not approval_token or \
-                hashlib.sha256(approval_token.encode()).hexdigest() != self._token_hash:
-            raise PermissionError("ユーザー承認トークンなし/不一致: 有効化拒否")
+
+    def authorize_card(self, card_id: str, approval_token_hash: str, *,
+                       approver: str = "") -> None:
+        """個別承認カードに対する承認トークンハッシュと承認主体を固定する。
+
+        発行済みのカードに対してだけ承認でき、一度固定した承認は別の値へ
+        差し替えられない (承認の主体・対象の固定。P0-09 / C-6)。"""
+        if not card_id or not approval_token_hash:
+            raise ValueError("card_id と approval_token_hash が必須")
+        if not str(approver or "").strip():
+            raise ValueError("承認主体 (approver) が必須")
+        if not any(rec.card_id == str(card_id)
+                   for _, rec in self._cards.values()):
+            raise PermissionError("発行済みの承認カードに対してだけ承認できる")
+        existing = self._card_tokens.get(str(card_id))
+        if existing and existing != str(approval_token_hash):
+            raise PermissionError("固定済みの承認を別の承認で置き換えられない")
+        approver_name = self._check_approver(approver)
+        self._card_tokens[str(card_id)] = str(approval_token_hash)
+        self._card_approvers[str(card_id)] = approver_name
+
+    def activate(self, name: str, approval_token: str = "", *,
+                 expected_sha: str = "",
+                 expected_bundle_sha256: str = "",
+                 card_id: str = "",
+                 bundle_files: dict | None = None) -> SkillCandidate:
         if name not in self._cards:
             raise KeyError(f"承認カードなし: {name}")
-        cand, audit, sandbox = self._cards[name]
+        cand, record = self._cards[name]
+        # 個別カードの承認 (トークンのハッシュと承認主体) を必須照合する。
+        # 共通トークンへのフォールバックは無い (C-6)。
+        expected_hash = (self._card_tokens.get(record.card_id)
+                         or record.card_token_hash)
+        if not expected_hash or not self._card_approvers.get(record.card_id):
+            raise PermissionError("このカードに対する個別の承認がない: 有効化拒否")
+        if not approval_token or \
+                hmac.compare_digest(
+                    hashlib.sha256(approval_token.encode()).hexdigest(),
+                    expected_hash) is not True:
+            raise PermissionError("ユーザー承認トークンなし/不一致: 有効化拒否")
         if not re.fullmatch(r"[0-9a-f]{40}", cand.sha or ""):
             raise ValueError("SHA固定なしでは有効化しない")
+        # 発行済みの承認カードそのもの (変更不能な記録) との一致を再検証する。
+        # 有効化の対象は card_id で指定し、呼出側が差し替えた候補は通さない。
+        if not card_id or card_id != record.card_id:
+            raise PermissionError("承認カードのIDと有効化対象が不一致")
+        if cand.sha != record.sha or cand.name != record.name \
+                or cand.repo != record.repo or cand.license != record.license:
+            raise PermissionError("承認後に候補の内容が変わったため有効化しない")
+        if not expected_sha or record.sha != expected_sha:
+            raise PermissionError("承認カードの候補SHAと有効化対象SHAが不一致")
+        if not expected_bundle_sha256 or not record.bundle_sha256 \
+                or record.bundle_sha256 != expected_bundle_sha256:
+            raise PermissionError("承認カードのソース一式SHAと有効化対象が不一致")
+        # PRE-C05: 有効化時も実ファイル一式が必須で、全ファイルのSHA・
+        # bundle_sha256 を再照合する。実体なしでは有効化しない。
+        if not bundle_files or not isinstance(bundle_files, dict):
+            raise PermissionError(
+                "有効化時に実ファイル一式 (bundle_files) の再照合が必要")
+        if True:
+            if bundle_digest(bundle_files) != record.bundle_sha256:
+                raise PermissionError(
+                    "有効化時の実ファイル一式が承認カードと不一致")
+            actual_hashes = tuple(sorted(
+                _bundle_file_hashes(bundle_files).items()))
+            if not record.file_hashes or actual_hashes != record.file_hashes:
+                raise PermissionError(
+                    "有効化時の個別ファイルSHAが承認カードと不一致")
+        import copy
         if name in self._active:
             self._history.setdefault(name, []).append(self._active[name])
-        cand.status = "active"
-        self._active[name] = cand
-        return cand
+        active_copy = copy.deepcopy(cand)
+        active_copy.status = "active"
+        self._active[name] = active_copy
+        return copy.deepcopy(active_copy)
     def auto_install(self, *a, **k):
         raise PermissionError("本番自動導入は禁止 (ユーザー承認ゲート必須)")
     def active(self, name):
-        return self._active.get(name)
+        """有効化済み候補のコピー (内部の候補は書き換えられない)。"""
+        import copy
+        cur = self._active.get(name)
+        return copy.deepcopy(cur) if cur is not None else None
     def rollback(self, name: str):
         """異常時即時無効化/前版復帰。戻り値=復帰先候補 or None(無効)。"""
+        import copy
         cur = self._active.pop(name, None)
         if cur is not None:
             cur.status = "disabled"
@@ -525,7 +841,7 @@ class SkillRegistry:
             prev = hist.pop()
             prev.status = "active"
             self._active[name] = prev
-            return prev
+            return copy.deepcopy(prev)  # 内部の候補を直接返さない
         return None
     def on_anomaly(self, name: str, reason: str):
         """実行時異常テレメトリで即時ロールバック。"""

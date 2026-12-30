@@ -24,21 +24,36 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import math
 import json
+import threading
 import time
 from typing import Any, Callable
 
-from .adapters import (DefinitiveUnavailable, ExecutorResult,
-                       UnknownResultError, _normalize_executor_result)
+from .adapters import safe_reason_code
+from .consent import ConsentAuthority
+from ..safety import exthold
+from .execgate import (ExecGate, ExecutionRequest, body_digest,
+                       capability_of)
 
 try:  # profile.py (並行実装) の定数・同一判定があれば使う。無ければ設計書の値。
     from .profile import CORE_ROLES as _PROFILE_CORE_ROLES
     from .profile import MUSE_TARGET as _PROFILE_MUSE_TARGET
     from .profile import same_model as _profile_same_model
+    from .profile import apply_role_override as _apply_role_override
 except Exception:  # pragma: no cover - profile 未配置時
     _PROFILE_CORE_ROLES = None
     _PROFILE_MUSE_TARGET = None
     _profile_same_model = None
+
+    def _apply_role_override(cfg, override):  # pragma: no cover
+        out = copy.deepcopy(cfg)
+        if isinstance(override, str):
+            out["target"] = override
+        elif isinstance(override, dict):
+            out.update({k: v for k, v in copy.deepcopy(override).items()
+                        if k != "enabled"})
+        return out
 
 MUSE_TARGET = _PROFILE_MUSE_TARGET if isinstance(_PROFILE_MUSE_TARGET, str) \
     and _PROFILE_MUSE_TARGET else "@muse"
@@ -62,24 +77,87 @@ class StageWorkflow:
                  pending_store: Any = None,
                  send_approved=None,
                  identity_check: Callable | None = None,
-                 now_fn: Callable | None = None):
+                 now_fn: Callable | None = None,
+                 user_id: str = "", vm_generation: Any = 0,
+                 vm_id: str | None = None,
+                 journal: Any = None, killswitch: Any = None,
+                 generation_check: Callable | None = None,
+                 pool: Any = None, cost_pct: float = 0.0,
+                 supported_efforts: dict[str, Any] | None = None,
+                 strict_order: bool = True, domain: str = "",
+                 skill: str = "",
+                 require_stop_target: bool | None = None):
         self.profile = profile if isinstance(profile, dict) else {}
+        # 依頼IDの束縛 (P0-05): 利用者・VM識別子・VM世代が違う結果は受け取らない。
+        self.user_id = str(user_id or "")
+        self.vm_generation = vm_generation
+        self.pending_store = pending_store
+        if vm_id is not None:
+            self.vm_id = str(vm_id)
+        else:
+            vm_id_fn = getattr(pending_store, "vm_id", None)
+            self.vm_id = str(vm_id_fn()) if callable(vm_id_fn) else ""
+        # 送信前の操作意図の永続化 (P0-04)。None なら再起動をまたぐ保持はない。
+        self.journal = journal
+        self.killswitch = killswitch
+        # 共有利用枠 (接続/契約単位。P0-04)
+        self.pool = pool
+        try:
+            _cost = float(cost_pct or 0.0)
+            if isinstance(cost_pct, bool) or not math.isfinite(_cost) \
+                    or _cost < 0:
+                _cost = math.nan
+        except (TypeError, ValueError):
+            _cost = math.nan
+        self.cost_pct = _cost
+        # 接続IDまたはアダプターID -> 対応思考量の集合 (override 再検証用。P0-03)
+        self.supported_efforts = (dict(supported_efforts)
+                                  if supported_efforts is not None else None)
+        # 工程順は既定で強制する (P0-05)。単段の試験・隔離用途だけが
+        # strict_order=False を明示できる。
+        self.strict_order = bool(strict_order)
+        if not self.strict_order and not exthold.test_path_enabled():
+            # 工程順の省略は隔離試験専用 (Astra第5回 C-3)。公開入口では不可。
+            raise ValueError("strict_order=False は隔離試験専用")
+        self.domain = str(domain or "")
+        self.skill = str(skill or "")
+        # 停止対象 (分野) を解決できない実行を保留する (Astra第5回)
+        # 既定は停止装置があるとき有効 (Router と同じ。Astra第6回前監査 P0-4)
+        self.require_stop_target = (killswitch is not None
+                                    if require_stop_target is None
+                                    else bool(require_stop_target))
+        # 起動直前に VM世代 (import による入替え) が変わっていないか確認する。
+        self.generation_check = generation_check
         self.executors: dict[str, Callable] = dict(executors or {})
         self.runtime = runtime  # None = 状態ゲートなし / dict = ready のみ実行
         self.host = host
         self.audit: list = audit if audit is not None else []
-        # 保留記録の永続化先 (ProfileStore か dict)。None ならメモリのみ。
-        self.pending_store = pending_store
-        # send 許可のある接続ID (候補IDでも可) の集合、または判定関数。
+        # send 許可のある接続IDだけの集合、または判定関数。
         # 既定は空 = 外部へ送らない (fail closed)。
         self.send_approved = send_approved
         # 実行ファイル同一性の照合。False なら binary_changed。
         self.identity_check = identity_check
         self._now_fn = now_fn or time.time
-        self._pending: dict[str, dict] = {}       # request_id -> 依頼レコード
+        self._mem_pending: dict = {}              # 保存先なし時の保留記録
         self._implementation_actual: dict[str, str] = {}  # job_id -> candidate
         self._implementation_actual_default: str | None = None
-        self._unknown: dict[tuple[str, str], dict] = {}  # (job,stage)->記録
+        # (job, role, input_digest) -> 記録。stage_id は追跡用で業務キーに含めない
+        self._unknown: dict[tuple[str, str, str], dict] = {}
+        # 実行中の (job, 工程)。同じ工程の再入・並行実行を拒否する (P1-3)
+        self._inflight: set = set()
+        self._inflight_lock = threading.Lock()
+
+    def _stop_reason(self) -> str:
+        """停止の理由 (空文字なら実行可)。破損・不明も停止として扱う (P0-08)。"""
+        if self.killswitch is None:
+            return ""
+        try:
+            ok, reason = self.killswitch.check_automatic(
+                self.domain, self.skill,
+                require_target=self.require_stop_target)
+        except Exception:
+            return "stop_state_unreadable"
+        return "" if ok else (reason or "stopped")
 
     # --- profile 読み取り --------------------------------------------------
     @property
@@ -99,12 +177,16 @@ class StageWorkflow:
         return conns if isinstance(conns, dict) else {}
 
     def _candidate_connection(self, candidate_id: str) -> str:
+        if not math.isfinite(self.cost_pct) or self.cost_pct < 0:
+            return "blocked", "invalid_cost"
         cand = self._candidates().get(candidate_id)
         if isinstance(cand, dict):
             return str(cand.get("connection") or "")
         return ""
 
     def _candidate_model(self, candidate_id: str) -> str:
+        if not math.isfinite(self.cost_pct) or self.cost_pct < 0:
+            return "blocked", "invalid_cost"
         cand = self._candidates().get(candidate_id)
         if isinstance(cand, dict):
             return str(cand.get("model") or "")
@@ -135,13 +217,14 @@ class StageWorkflow:
         return ""
 
     def _runtime_status(self, candidate_id: str) -> str:
+        """確認状態は候補IDだけで参照する (P0-03)。
+
+        接続IDと同名の別候補の確認状態を流用しないため、接続IDへの
+        フォールバックは行わない。"""
         if self.runtime is None:
-            return "ready"
+            # 確認状態が与えられないときは ready 扱いにしない (P0-03)。
+            return "unverified"
         value = self.runtime.get(candidate_id)
-        if value is None:
-            conn_id = self._candidate_connection(candidate_id)
-            if conn_id:
-                value = self.runtime.get(conn_id)
         if isinstance(value, dict):
             return str(value.get("status") or "unverified")
         if isinstance(value, str) and value:
@@ -182,15 +265,30 @@ class StageWorkflow:
         return False
 
     def set_implementation_actual(self, candidate: str, job_id: str | None = None) -> None:
-        """実装工程の実際の担当を記録する (独立レビュー判定用)。"""
+        """実装工程の実際の担当を記録する (独立レビュー判定用)。永続化する。
+
+        保存失敗は握りつぶさない (P0-05: 失敗時に設定上の担当へ戻さない)。"""
         if job_id is not None:
+            def save(data):
+                data.setdefault("actuals", {})[str(job_id)] = str(candidate)
+            self._pending_update(save)
             self._implementation_actual[str(job_id)] = str(candidate)
         else:
             self._implementation_actual_default = str(candidate)
 
+    _ACTUAL_UNREADABLE = "\x00unreadable"
+
     def _implementation_actual_for(self, job_id: str) -> str | None:
         if str(job_id) in self._implementation_actual:
             return self._implementation_actual[str(job_id)]
+        try:
+            stored = (self._pending_snapshot().get("actuals") or {}).get(
+                str(job_id))
+        except Exception:
+            # 実担当の記録を読めないとき、設定上の担当へ推定復帰しない (P0-05)。
+            return self._ACTUAL_UNREADABLE
+        if stored:
+            return str(stored)
         if self._implementation_actual_default:
             return self._implementation_actual_default
         cfg = self._roles().get("implementation")
@@ -203,6 +301,8 @@ class StageWorkflow:
         if role != "review" or not self.profile.get("require_distinct_reviewer"):
             return ""
         actual = self._implementation_actual_for(job_id)
+        if actual == self._ACTUAL_UNREADABLE:
+            return "reviewer_identity_unknown"
         if actual is None:
             return ""  # 実績も設定も無ければ同一とは判定しない
         same = self._same_model(target, actual)
@@ -244,66 +344,388 @@ class StageWorkflow:
         return result
 
     # --- 保留記録の永続化 --------------------------------------------------
-    def _pending_load(self) -> dict:
-        store = self.pending_store
-        if store is None:
-            return {}
-        if isinstance(store, dict):
-            requests = store.get("requests")
-            return dict(requests) if isinstance(requests, dict) else {}
-        data = store.load_pending() or {}
-        requests = data.get("requests")
-        return dict(requests) if isinstance(requests, dict) else {}
+    def _pending_update(self, fn):
+        """保留記録の読取・判定・更新を1つの排他的な更新として行う (P0-05)。
 
-    def _pending_save_record(self, record: dict) -> None:
+        ProfileStore ならファイルロックの下で、dict / メモリのみなら
+        そのまま。fn(data) は data を直接書き換えて結果を返す。"""
         store = self.pending_store
         if store is None:
-            return
-        # プロンプト本文は保存しない (ダイジェストだけ)。
-        persisted = {k: v for k, v in record.items() if k != "prompt"}
-        requests = self._pending_load()
-        requests[record["request_id"]] = persisted
+            return fn(self._mem_pending)
         if isinstance(store, dict):
-            store["requests"] = requests
+            return fn(store)
+        update = getattr(store, "update_local_state", None)
+        if callable(update):
+            return update("pending", fn)
+        data = store.load_pending() or {}  # 排他更新のない旧型の保存先
+        result = fn(data)
+        store.save_pending(data)
+        return result
+
+    def _pending_snapshot(self) -> dict:
+        store = self.pending_store
+        if store is None:
+            return self._mem_pending
+        if isinstance(store, dict):
+            return store
+        return store.load_pending() or {}
+
+    def _save_job_override(self, job_id: str, role: str, override: Any) -> None:
+        """今回限りの担当変更をジョブ単位で永続化する (P0-05 / 受入12)。"""
+        def save(data):
+            data.setdefault("job_overrides", {}).setdefault(
+                str(job_id), {})[str(role)] = copy.deepcopy(override)
+        self._pending_update(save)
+
+    def _load_job_override(self, job_id: str, role: str) -> Any:
+        data = self._pending_snapshot()
+        return ((data.get("job_overrides") or {}).get(str(job_id)) or {}).get(
+            str(role))
+
+    def _start_snapshot(self, job_id: str, role: str) -> dict | None:
+        """工程の開始時に確認した親工程の完了IDを固定する (Astra第5回 C-3)。
+
+        完了時はこの値と現在の正本を比較する。読めなければ None (保留)。"""
+        try:
+            data = self._pending_snapshot()
+        except Exception:
+            return None
+        completed = (data.get("completed_stages") or {}).get(str(job_id)) or {}
+        parents = {}
+        if role in CORE_ROLES:
+            for earlier_role in CORE_ROLES[:CORE_ROLES.index(role)]:
+                prev = completed.get(earlier_role)
+                parents[earlier_role] = (prev.get("completion_id")
+                                         if isinstance(prev, dict) else None)
+        # 候補ごとの実体 (モデル・接続) も開始時に固定する。実行中に profile の
+        # 候補モデルを書き換えても、実際に送った実体と違う値を完了記録に
+        # 残さない (Astra第6回前監査 P1-3)。
+        bindings = {}
+        try:
+            for cid in self._candidates():
+                bindings[str(cid)] = (self._candidate_model(cid),
+                                      self._candidate_connection(cid))
+        except Exception:
+            return None
+        return {"parents": parents, "revision": self.revision,
+                "vm_generation": self.vm_generation, "bindings": bindings}
+
+    @staticmethod
+    def _parents_changed(start_parents: dict, job_stages: dict) -> list:
+        """開始時の親完了IDと現在の正本が食い違う親工程の一覧。"""
+        changed = []
+        for earlier_role, started_id in (start_parents or {}).items():
+            prev = job_stages.get(earlier_role)
+            current_id = prev.get("completion_id") if isinstance(prev, dict) \
+                else None
+            if started_id != current_id:
+                changed.append(earlier_role)
+        return changed
+
+    def _record_stage_done(self, job_id: str, role: str, actual: str, *,
+                           input_digest: str = "", diff_id: str = "",
+                           model: str = "", connection: str = "",
+                           start: dict | None = None) -> bool:
+        """工程の完了証拠と実担当を同じ排他更新で保存する (P0-05 / C-3)。
+
+        ``start`` (開始時に固定した親完了ID・設定版・VM世代) が現在の正本と
+        食い違う場合 (開始後に上流が再発行された遅延結果) は、完了にも実担当にも
+        しない。遅延結果の記録 (late_results) だけを残して False を返す。"""
+        def save(data):
+            job_stages = data.setdefault("completed_stages", {}).setdefault(
+                str(job_id), {})
+            if start is not None:
+                changed = self._parents_changed(start.get("parents") or {},
+                                                job_stages)
+                if start.get("revision") != self.revision:
+                    changed.append("revision")
+                if start.get("vm_generation") != self.vm_generation:
+                    changed.append("vm_generation")
+                sb = (start.get("bindings") or {}).get(str(actual))
+                if str(actual) != MUSE_TARGET and sb is not None \
+                        and (self._candidate_model(actual),
+                             self._candidate_connection(actual)) != tuple(sb):
+                    changed.append("candidate_binding")
+                if changed:
+                    data.setdefault("late_results", []).append({
+                        "job_id": str(job_id), "role": str(role),
+                        "actual_target": str(actual),
+                        "reason": "stale_parent", "changed": sorted(changed),
+                        "at": float(self._now_fn())})
+                    return False
+            start_binding = None
+            if start is not None and str(actual) != MUSE_TARGET:
+                sb0 = (start.get("bindings") or {}).get(str(actual))
+                start_binding = tuple(sb0) if sb0 is not None else None
+            parent_ids = {}
+            if role in CORE_ROLES:
+                idx = CORE_ROLES.index(role)
+                for earlier_role in CORE_ROLES[:idx]:
+                    prev = job_stages.get(earlier_role)
+                    if isinstance(prev, dict):
+                        parent_ids[earlier_role] = prev.get("completion_id")
+                # 前工程の完了を記録し直したら下流の完了・保留依頼・実担当を失効させる
+                for later in CORE_ROLES[idx + 1:]:
+                    job_stages.pop(later, None)
+                if role == "design":
+                    actuals = data.get("actuals")
+                    if isinstance(actuals, dict):
+                        actuals.pop(str(job_id), None)
+                for rec in (data.get("requests") or {}).values():
+                    if isinstance(rec, dict) and rec.get("job_id") == str(job_id) \
+                            and rec.get("role") in CORE_ROLES[idx + 1:] \
+                            and rec.get("state") == "pending":
+                        rec["state"] = "superseded"
+            data["seq"] = int(data.get("seq") or 0) + 1
+            completion_id = f"cmp-{job_id}-{role}-{data['seq']}"
+            job_stages[str(role)] = {
+                "completion_id": completion_id,
+                "actual_target": str(actual),
+                "model": model or (start_binding[0] if start_binding
+                                   else self._candidate_model(actual)),
+                "connection": connection or (start_binding[1] if start_binding
+                                             else self._candidate_connection(actual)),
+                "input_digest": str(input_digest or ""),
+                "diff_id": str(diff_id or ""),
+                "parent_completed_ids": parent_ids,
+                "seq": data["seq"],
+                "revision": self.revision,
+                "completed_at": float(self._now_fn()),
+                "user_id": self.user_id,
+                "vm_id": self.vm_id,
+                "vm_generation": self.vm_generation,
+            }
+            if role == "implementation":
+                # 実担当は完了記録と同じ排他更新で保存する (別々に保存しない)
+                data.setdefault("actuals", {})[str(job_id)] = str(actual)
+            return True
+        return bool(self._pending_update(save))
+
+    def _completion_valid(self, rec, role: str, completed_map: dict) -> bool:
+        """完了記録が現在の利用者・VM・世代・設定版・担当実体と一致するか。
+
+        PRE-C04: 別 user/VM/世代/revision の完了記録、入力ダイジェストや
+        親完了ID・モデル・接続が欠落/不一致の記録は完了として扱わない。"""
+        if not isinstance(rec, dict):
+            return False
+        if not str(rec.get("completion_id") or ""):
+            return False
+        if str(rec.get("user_id", "")) != self.user_id:
+            return False
+        if str(rec.get("vm_id", "")) != self.vm_id:
+            return False
+        if rec.get("vm_generation") != self.vm_generation:
+            return False
+        if rec.get("revision") != self.revision:
+            return False
+        if not str(rec.get("input_digest") or ""):
+            return False
+        actual = str(rec.get("actual_target") or "")
+        if not actual:
+            return False
+        if actual == MUSE_TARGET:
+            if str(rec.get("model") or "") or str(rec.get("connection") or ""):
+                return False
         else:
-            store.save_pending({"requests": requests})
+            if actual not in self._candidates():
+                return False
+            model = self._candidate_model(actual)
+            connection = self._candidate_connection(actual)
+            if not model or not connection:
+                return False
+            if str(rec.get("model") or "") != model \
+                    or str(rec.get("connection") or "") != connection:
+                return False
+        parents = rec.get("parent_completed_ids")
+        if not isinstance(parents, dict):
+            return False
+        if role in CORE_ROLES:
+            for earlier_role in CORE_ROLES[:CORE_ROLES.index(role)]:
+                prev = completed_map.get(earlier_role)
+                if not isinstance(prev, dict) \
+                        or parents.get(earlier_role) != prev.get("completion_id") \
+                        or not prev.get("completion_id"):
+                    return False
+        return True
+
+    def _earlier_stage_blocker(self, job_id: str, role: str,
+                               data: dict | None = None, *,
+                               require_completed: bool = False) -> str | None:
+        """同じジョブで、前の工程が未完了なら理由コードを返す (再起動をまたいで有効)。
+
+        過去の completed 依頼を無条件に完了集合へ復活させない (P0-05)。
+        完了として扱うのは現在有効な ``completed_stages`` (上流再発行で
+        下流ごと失効する) に存在する工程だけ。"""
+        if role not in CORE_ROLES:
+            return None
+        earlier = CORE_ROLES[:CORE_ROLES.index(role)]
+        if not earlier:
+            return None
+        if data is None:
+            data = self._pending_snapshot()
+        completed_map = (data.get("completed_stages") or {}).get(str(job_id)) or {}
+        completed_roles = {
+            r for r in earlier
+            if self._completion_valid(completed_map.get(r), r, completed_map)}
+        now = float(self._now_fn())
+        for rec in (data.get("requests") or {}).values():
+            if not isinstance(rec, dict) or rec.get("job_id") != job_id \
+                    or rec.get("role") not in earlier \
+                    or str(rec.get("user_id", "")) != self.user_id \
+                    or rec.get("vm_generation") != self.vm_generation \
+                    or (rec.get("vm_id") and self.vm_id
+                        and rec.get("vm_id") != self.vm_id):
+                continue
+            prev_role = rec.get("role")
+            if rec.get("state") == "completed":
+                # P0-05: 過去の completed 依頼は無条件に完了集合へ再登録しない。
+                continue
+            # 過去の完了実績があっても、それより新しく発行された未完了依頼
+            # (入力が更新された v2 など) があれば、古い完了で後続を解放しない
+            # (P0-05)。完了より前の依頼 (完了で消費済み) だけを読み飛ばす。
+            done_seq = ((completed_map.get(prev_role) or {}).get("seq")
+                        if prev_role in completed_roles else None)
+            newer = done_seq is None or int(rec.get("seq") or 0) > int(done_seq)
+            if prev_role in completed_roles and not newer:
+                continue
+            if rec.get("state") == "pending":
+                if float(rec.get("expires_at") or 0) >= now:
+                    return "earlier_stage_pending"
+                return "earlier_stage_incomplete"
+            if rec.get("state") in ("expired", "superseded"):
+                return "earlier_stage_incomplete"
+        if self.journal is not None:
+            for prev in earlier:
+                try:
+                    unresolved = self.journal.unresolved()
+                except Exception:
+                    return "earlier_stage_unresolved"
+                prefix = self._journal_prefix(job_id, prev)
+
+                def _is_prev_unresolved(k):
+                    if k.startswith(prefix):
+                        return True
+                    parts = k.split(":")
+                    # 旧形式 wf:user:job:stage:candidate (stage=role の場合)
+                    return len(parts) >= 5 and parts[0] == "wf" \
+                        and parts[2] == job_id and parts[3] == prev
+                if any(_is_prev_unresolved(k) for k in unresolved):
+                    return "earlier_stage_unresolved"
+        if require_completed or self.strict_order:
+            for prev in earlier:
+                if prev not in completed_roles:
+                    return "earlier_stage_incomplete"
+        return None
 
     def _pending_host(self, *, role: str, prompt: str, job_id: str,
                       stage_id: str, input_digest: str, diff_id: str,
                       desired_target: str | None, attempts: list,
                       on_unavailable: str, effort: Any = None) -> dict:
-        request_id = "req-" + hashlib.sha256(json.dumps(
-            [job_id, stage_id, self.revision, input_digest, role,
-             desired_target, MUSE_TARGET],
-            ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:32]
+        """Muse (ホスト) への引渡し依頼を発行する。
+
+        依頼IDは利用者・VM識別子・VM世代・ジョブ・工程・設定版・本文・
+        差分ID・新規発行番号に束縛する。入力が変わって新しい依頼を発行
+        すると、同じ (ジョブ, 工程) の古い未完了依頼は superseded に失効する。
+        完了済み・期限切れの依頼IDは再利用しない。"""
+        prompt_digest = body_digest(prompt)
+        input_key = hashlib.sha256(json.dumps(
+            [self.user_id, self.vm_id, self.vm_generation, job_id,
+             self.revision, input_digest, prompt_digest, diff_id,
+             role, desired_target, MUSE_TARGET],
+            ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
         now = float(self._now_fn())
-        record = self._pending.get(request_id)
-        if record is None:
-            persisted = self._pending_load().get(request_id)
-            if isinstance(persisted, dict) and \
-                    persisted.get("state") == "pending" and \
-                    float(persisted.get("expires_at") or 0) >= now:
-                record = {**persisted, "prompt": prompt}
-            else:
-                record = {
-                    "request_id": request_id, "job_id": job_id,
-                    "stage_id": stage_id, "role": role,
-                    "revision": self.revision,
-                    "input_digest": input_digest,
-                    "prompt_digest": hashlib.sha256(
-                        prompt.encode("utf-8")).hexdigest(),
-                    "diff_id": diff_id, "desired_target": desired_target,
-                    "target": MUSE_TARGET, "prompt": prompt,
-                    "effort": effort, "state": "pending",
-                    "created_at": now,
-                    "expires_at": now + self.PENDING_TTL_SECONDS,
-                }
-                self._pending_save_record(record)
-            self._pending[request_id] = record
+
+        def issue(data):
+            stop_now = self._stop_reason()
+            if stop_now:
+                return {"_stopped": stop_now}
+            requests = data.setdefault("requests", {})
+            issued = 0
+            reusable = None
+            for rid, rec in requests.items():
+                if not isinstance(rec, dict):
+                    continue
+                same_slot = (
+                    rec.get("user_id", "") == self.user_id
+                    and rec.get("vm_generation") == self.vm_generation
+                    and rec.get("vm_id", "") == self.vm_id
+                    and rec.get("job_id") == job_id
+                    and rec.get("role") == role
+                )
+                if rec.get("input_key") == input_key:
+                    issued = max(issued, int(rec.get("issue_no") or 0))
+                    if rec.get("state") == "pending":
+                        if float(rec.get("expires_at") or 0) >= now:
+                            reusable = dict(rec)  # 同じ入力の未完了依頼を再利用
+                        else:
+                            rec["state"] = "expired"
+                elif same_slot and rec.get("state") == "pending":
+                    # 入力・差分・設定が変わったので旧依頼を失効させる (P0-05)
+                    rec["state"] = "superseded"
+            if reusable is not None:
+                return reusable
+            issue_no = issued + 1
+            data["seq"] = int(data.get("seq") or 0) + 1
+            if role in CORE_ROLES:
+                idx = CORE_ROLES.index(role)
+                later_roles = set(CORE_ROLES[idx + 1:])
+                # 前工程を新しい入力で再発行したら、旧完了と下流の完了・
+                # 保留依頼・実担当・レビュー実績をまとめて失効させる (P0-05)。
+                done = (data.get("completed_stages") or {}).get(job_id)
+                if isinstance(done, dict):
+                    done.pop(role, None)
+                    for later in later_roles:
+                        done.pop(later, None)
+                if role in ("design", "implementation"):
+                    actuals = data.get("actuals")
+                    if isinstance(actuals, dict):
+                        actuals.pop(job_id, None)
+                    self._implementation_actual.pop(str(job_id), None)
+                for rec in requests.values():
+                    if isinstance(rec, dict) and rec.get("job_id") == job_id \
+                            and rec.get("user_id", "") == self.user_id \
+                            and rec.get("vm_generation") == self.vm_generation \
+                            and rec.get("role") in later_roles \
+                            and rec.get("state") == "pending":
+                        rec["state"] = "superseded"
+            request_id = "req-" + hashlib.sha256(
+                f"{input_key}:{issue_no}".encode("utf-8")).hexdigest()[:32]
+            if request_id in requests:  # 完了済みIDを再利用しない
+                raise RuntimeError("request_id collision")
+            rec = {
+                "request_id": request_id, "input_key": input_key,
+                "issue_no": issue_no, "user_id": self.user_id,
+                "vm_id": self.vm_id,
+                "vm_generation": self.vm_generation, "job_id": job_id,
+                "stage_id": stage_id, "role": role, "revision": self.revision,
+                "input_digest": input_digest, "seq": data["seq"],
+                # 発行時に確認した親工程の完了ID (遅延結果の検出用。C-3)
+                "start_parents": {
+                    er: ((((data.get("completed_stages") or {}).get(job_id)
+                           or {}).get(er) or {}).get("completion_id"))
+                    for er in (CORE_ROLES[:CORE_ROLES.index(role)]
+                               if role in CORE_ROLES else ())},
+                # プロンプト本文は保存しない (ダイジェストだけ)。
+                "prompt_digest": prompt_digest,
+                "diff_id": diff_id, "desired_target": desired_target,
+                "target": MUSE_TARGET, "effort": effort, "state": "pending",
+                "created_at": now, "expires_at": now + self.PENDING_TTL_SECONDS,
+            }
+            requests[request_id] = rec
+            return dict(rec)
+
+        record = self._pending_update(issue)
+        if "_stopped" in record:
+            return self._result(
+                status="held", reason_code=f"stopped:{record['_stopped']}"[:120],
+                role=role, desired_target=desired_target, actual_target=None,
+                job_id=job_id, stage_id=stage_id, attempts=attempts,
+                on_unavailable=on_unavailable)
+        request_id = record["request_id"]
         request = {k: record.get(k) for k in
                    ("request_id", "job_id", "stage_id", "role", "revision",
-                    "input_digest", "diff_id", "desired_target", "target",
-                    "prompt")}
+                    "input_digest", "diff_id", "desired_target", "target")}
+        request["prompt"] = prompt
         handoff = {
             "kind": "host", "request_id": request_id, "role": role,
             "effort": record.get("effort"), "effort_is_advisory": True,
@@ -318,18 +740,40 @@ class StageWorkflow:
             attempts=attempts, on_unavailable=on_unavailable,
             handoff=handoff)
 
-    def _send_approved(self, candidate_id: str) -> bool:
+    def _send_approved(self, candidate_id: str, request=None) -> bool:
+        """send 許可は接続IDだけで照合する (P0-03)。
+
+        候補IDと接続IDは別の名前空間なので、候補IDが許可集合に含まれていても
+        許可とみなさない (名称の重なりで別接続の許可を誤用しない)。
+        接続を持たない候補は許可できない。
+
+        ``send_approved`` が ``ConsentAuthority`` なら、信頼済みの許可保存先を
+        読んで検証する (外部実行はこれだけが承認の代わりになる。P0-02)。
+        集合・関数は呼出側の自己申告なので、拒否の追加条件としてだけ使い、
+        外部実行の承認の代わりにはしない。"""
         approved = self.send_approved
         if approved is None:
             return False
         conn_id = self._candidate_connection(candidate_id)
+        if not conn_id:
+            return False
+        if type(approved) is ConsentAuthority:
+            return request is not None and approved.verify(
+                request, adapter_id=self._candidate_adapter(candidate_id))
         if callable(approved):
             try:
-                return bool(approved(conn_id or candidate_id))
+                return bool(approved(conn_id))
             except Exception:
                 return False
         approved_set = {str(a) for a in approved}
-        return candidate_id in approved_set or conn_id in approved_set
+        return conn_id in approved_set
+
+    def _candidate_adapter(self, candidate_id: str) -> str:
+        conn_id = self._candidate_connection(candidate_id)
+        conn = self._connections().get(conn_id)
+        if isinstance(conn, dict):
+            return str(conn.get("adapter") or "")
+        return str(conn or "")
 
     # --- 1候補の実行 -------------------------------------------------------
     def _spec_dict(self, *, role: str, candidate_id: str, effort: Any,
@@ -353,22 +797,81 @@ class StageWorkflow:
             spec["effort"] = effort
         return spec
 
+    # 自動代替してはいけない確認状態 (別の提供元へ黙って切り替えない)
+    _AUTH_BLOCK_STATUSES = ("needs_auth", "auth_expired")
+
+    @staticmethod
+    def _business_digest(job_id: str, role: str, input_digest: str,
+                         prompt_digest: str = "") -> str:
+        """業務キー (PRE-C03 / Astra第5回 C-2①)。
+
+        呼出側が渡す input_digest は自己申告で、同じ本文のまま付け替えるだけで
+        別業務にできてしまう。業務キーは実際に送る本文のダイジェスト (正規化済みの
+        実入力) から導出し、input_digest は含めない。本文が同じなら input_digest が
+        違っても同一の業務操作として扱い、未解決記録を迂回できない。"""
+        return hashlib.sha256(json.dumps(
+            [str(job_id), str(role), str(prompt_digest or "")],
+            ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:32]
+
+    def _journal_key(self, job_id: str, role: str, input_digest: str,
+                     candidate_id: str, prompt_digest: str = "") -> str:
+        # VM世代は含めない: import で入れ替わっても、結果不明の操作は残す。
+        digest = self._business_digest(job_id, role, input_digest,
+                                       prompt_digest)
+        return f"wf:{self.user_id}:{job_id}:{role}:{digest}:{candidate_id}"
+
+    def _journal_prefix(self, job_id: str, role: str,
+                        input_digest: str | None = None,
+                        prompt_digest: str = "") -> str:
+        if input_digest is None:
+            return f"wf:{self.user_id}:{job_id}:{role}:"
+        digest = self._business_digest(job_id, role, input_digest,
+                                       prompt_digest)
+        return f"wf:{self.user_id}:{job_id}:{role}:{digest}:"
+
+    def _effort_supported(self, candidate_id: str, effort: Any) -> bool:
+        """override 等で指定された思考量が接続の対応範囲内か (P0-03)。
+
+        PRE-C11: 対応表を使う経路では、対応思考量が不明な adapter は
+        effort=None (指定なし) でも許可しない。対応表自体を使わない
+        隔離用の呼出 (supported_efforts=None) だけ従来どおり。"""
+        if self.supported_efforts is None:
+            return True
+        conn_id = self._candidate_connection(candidate_id)
+        conn = self._connections().get(conn_id)
+        adapter = conn.get("adapter") if isinstance(conn, dict) else conn
+        allowed = self.supported_efforts.get(conn_id)
+        if allowed is None and adapter:
+            allowed = self.supported_efforts.get(str(adapter))
+        if allowed is None:
+            return False
+        if effort is None:
+            return True  # 対応範囲が判明している adapter の既定思考量
+        return str(effort) in {str(e) for e in allowed}
+
     def _try_candidate(self, *, role: str, candidate_id: str, effort: Any,
                        prompt: str, job_id: str, stage_id: str,
-                       diff_id: str) -> tuple[str, Any]:
-        """候補を1回だけ試す。
+                       diff_id: str, data_tags=None,
+                       input_digest: str = "") -> tuple[str, Any]:
+        """候補を1回だけ試す。実行器の呼出は共通ゲート (ExecGate) を通す。
 
         戻り値 (kind, payload):
           ("ok", answer) / ("unavailable", reason_code) 未送信で代替可 /
           ("unknown", reason_code) 送信後不明で代替不可 /
-          ("blocked", reason_code) 課金等で代替不可の保留
+          ("blocked", reason_code) 課金・許可・認証・停止等で代替不可の保留
         """
+        if not math.isfinite(self.cost_pct) or self.cost_pct < 0:
+            return "blocked", "invalid_cost"
         cand = self._candidates().get(candidate_id)
-        conn = self._connections().get(self._candidate_connection(candidate_id))
+        conn_id = self._candidate_connection(candidate_id)
+        conn = self._connections().get(conn_id)
         if (isinstance(cand, dict) and cand.get("enabled") is False) or \
                 (isinstance(conn, dict) and conn.get("enabled") is False):
             # 利用停止は即時反映。未送信の利用不能として代替分岐に乗せる。
             return "unavailable", "disabled"
+        if self.profile.get("muse_only"):
+            # muse_only のときは外部経路を閉じる (候補・手動変更を含む)。
+            return "blocked", "muse_only"
         billing_block = self._billing_block(candidate_id)
         if billing_block:
             return "blocked", billing_block
@@ -376,51 +879,156 @@ class StageWorkflow:
         if status != "ready":
             if status in _NO_FALLBACK_STATUSES:
                 return "unknown", status
+            if status in self._AUTH_BLOCK_STATUSES:
+                return "blocked", status
             return "unavailable", status
-        if not self._send_approved(candidate_id):
-            # send 許可なし。代替経由でもほかの外部AIへは送らない。
-            return "blocked", "send_not_approved"
-        if self.identity_check is not None:
-            try:
-                identical = self.identity_check(candidate_id)
-            except Exception:
-                identical = False
-            if identical is False:
-                # まだ送っていないので代替してよい
-                return "unavailable", "binary_changed"
         executor = self.executors.get(candidate_id)
         if executor is None:
             return "unavailable", "executor_missing"
+        # 公開版は外部実行をコード上で保留する (Astra第5回 C-1)。利用枠の予約・
+        # ジャーナル・承認の消費・実行器の呼出のどれにも進まない。
+        if exthold.external_held() and capability_of(executor) is not False:
+            return "blocked", exthold.HOLD_REASON
+        # 共有契約枠 (接続単位。P0-04)
+        if self.pool is not None and conn_id:
+            decision = self.pool.can_use(conn_id, cost_pct=self.cost_pct,
+                                         now=self._now_fn())
+            if not decision.allowed:
+                return "unavailable", "limited"
         spec = self._spec_dict(role=role, candidate_id=candidate_id,
                                effort=effort, job_id=job_id,
                                stage_id=stage_id, diff_id=diff_id)
-        try:
-            raw = executor(spec, prompt)
-        except DefinitiveUnavailable as exc:
-            if exc.sent:
-                return "unknown", "unknown_result"
-            return "unavailable", exc.reason_code
-        except UnknownResultError:
-            return "unknown", "unknown_result"
-        except Exception as exc:
-            # 既存 Router の RateLimitError は未送信の上限拒否として扱う。
-            # それ以外の汎用例外は送信後不明とみなし代替しない。
-            if type(exc).__name__ == "RateLimitError":
+        billing = str(conn.get("billing") or "unknown") \
+            if isinstance(conn, dict) else "unknown"
+        data_class = ",".join(sorted(str(t) for t in data_tags)) \
+            if data_tags else "general"
+        request = ExecutionRequest(
+            user_id=self.user_id, stage=role,
+            operation_id=self._journal_key(
+                job_id, role, input_digest, candidate_id,
+                prompt_digest=body_digest(prompt)),
+            connection=conn_id, model=self._candidate_model(candidate_id),
+            effort=None if effort is None else str(effort),
+            body_sha256=body_digest(prompt), data_class=data_class,
+            cost_condition=billing)
+
+        # 契約単位の利用枠は送信前に引き当てる。未確定 (結果不明) でも維持し、
+        # 確実に未送信と分かった場合だけ戻す (P0-04)。
+        reservation = None
+        if self.pool is not None and conn_id and self.cost_pct \
+                and hasattr(self.pool, "reserve"):
+            reservation = self.pool.reserve(conn_id, cost_pct=self.cost_pct)
+            if reservation is None:
                 return "unavailable", "limited"
+
+        def preflight():
+            """呼出の直前に、許可・同一性・VM世代・利用枠を最新の状態で確認し直す。
+
+            既に予約を取った場合は費用を二重計上しない (cost_pct=0 で
+            ロック・上限だけ確認する。P0-04)。"""
+            if not self._send_approved(candidate_id, request):
+                # send 許可なし。代替経由でもほかの外部AIへは送らない。
+                return "blocked", "send_not_approved"
+            if not self._effort_supported(candidate_id, effort):
+                return "blocked", "unsupported_effort"
+            if self.pool is not None and conn_id:
+                check_cost = 0.0 if reservation is not None else self.cost_pct
+                decision = self.pool.can_use(conn_id, cost_pct=check_cost,
+                                             now=self._now_fn())
+                if not decision.allowed:
+                    return "not_sent", "limited"
+            if self.generation_check is not None:
+                try:
+                    same_generation = self.generation_check()
+                except Exception:
+                    same_generation = False
+                if same_generation is not True:
+                    return "blocked", "vm_generation_changed"
+            if self.identity_check is not None:
+                try:
+                    identical = self.identity_check(candidate_id)
+                except Exception:
+                    identical = None
+                if identical is False:
+                    # まだ送っていないので代替してよい
+                    return "not_sent", "binary_changed"
+                if identical is not True:
+                    # 確認情報の欠落・不明は保留 (None を許可扱いにしない)
+                    return "blocked", "identity_unknown"
+            return None
+
+        gate = ExecGate(killswitch=self.killswitch, journal=self.journal,
+                        clock=self._now_fn, domain=self.domain,
+                        skill=self.skill,
+                        require_stop_target=self.require_stop_target)
+        res = gate.run(request, executor, spec, prompt, preflight=preflight,
+                       consent_verifier=(
+                           self.send_approved
+                           if type(self.send_approved) is ConsentAuthority
+                           else None),
+                       adapter_id=self._candidate_adapter(candidate_id),
+                       data_tags=data_tags,
+                       exclusive_prefix=self._journal_prefix(
+                           job_id, role, input_digest,
+                           prompt_digest=body_digest(prompt)),
+                       inflight_prefix=self._journal_prefix(job_id, role))
+        if res.kind in ("not_sent", "blocked") and reservation is not None:
+            self.pool.release(reservation)  # 未送信が確実なので戻す
+        if res.kind == "ok":
+            if reservation is not None and hasattr(self.pool, "settle"):
+                self.pool.settle(reservation)
+            elif self.pool is not None and conn_id and self.cost_pct \
+                    and reservation is None:
+                self.pool.consume(conn_id, cost_pct=self.cost_pct)
+            return "ok", res.answer
+        if res.kind == "not_sent":
+            if res.reason == "limited" and self.pool is not None and conn_id:
+                if self.pool.get(conn_id) is None:
+                    self.pool.upsert({"name": conn_id})
+                self.pool.mark_limited(conn_id, res.until)
+            return "unavailable", safe_reason_code(res.reason, "unavailable")
+        if res.kind == "unknown":
             return "unknown", "unknown_result"
-        result: ExecutorResult = _normalize_executor_result(raw)
-        if result.ok:
-            return "ok", result.answer
-        if result.unknown or result.sent:
-            return "unknown", result.reason_code or "unknown_result"
-        return "unavailable", result.reason_code or "unavailable"
+        if res.reason in ("consent_not_verified", "consent_unverifiable",
+                          "gate_required"):
+            return "blocked", "send_not_approved"  # 送信許可の未取得 (T13)
+        return "blocked", res.reason
 
     # --- 工程実行 ----------------------------------------------------------
     def run_stage(self, role: str, prompt: str, *, job_id: str,
                   stage_id: str | None = None, input_digest: str = "",
-                  override: Any = None, diff_id: str = "") -> dict:
+                  override: Any = None, diff_id: str = "",
+                  data_tags=None, require_prior_completed: bool = False) -> dict:
         stage_id = str(stage_id) if stage_id is not None else str(role)
         job_id = str(job_id)
+        # 同じ (job, 工程) の実行中は、本文が違っても再入・並行実行しない。
+        # 外部実行が2回走り、完了記録が後勝ちで上書きされるのを防ぐ
+        # (Astra第6回前監査 P1-3)。プロセスをまたぐ排他はジャーナル側 (inflight)。
+        key = (job_id, str(role))
+        with self._inflight_lock:
+            busy = key in self._inflight
+            if not busy:
+                self._inflight.add(key)
+        if busy:
+            return self._result(
+                status="held", reason_code="stage_in_progress", role=role,
+                desired_target=None, actual_target=None,
+                job_id=job_id, stage_id=stage_id)
+        try:
+            return self._run_stage_locked(
+                role, prompt, job_id=job_id, stage_id=stage_id,
+                input_digest=input_digest, override=override,
+                diff_id=diff_id, data_tags=data_tags,
+                require_prior_completed=require_prior_completed)
+        finally:
+            with self._inflight_lock:
+                self._inflight.discard(key)
+
+    def _run_stage_locked(self, role: str, prompt: str, *, job_id: str,
+                          stage_id: str, input_digest: str = "",
+                          override: Any = None, diff_id: str = "",
+                          data_tags=None,
+                          require_prior_completed: bool = False) -> dict:
         roles = self._roles()
         if role not in roles:
             # 未知工程は judge_chain 等へ流さず実行0回で保留 (設計 §4.2-4)。
@@ -428,7 +1036,56 @@ class StageWorkflow:
                 status="held", reason_code="unknown_role", role=role,
                 desired_target=None, actual_target=None,
                 job_id=job_id, stage_id=stage_id)
-        prior_unknown = self._unknown.get((job_id, stage_id))
+        stop = self._stop_reason()
+        if stop:
+            # 工程開始・Muse引渡し・後続解放の前に共通の停止判定を通す (P0-08)。
+            # 停止中の結果受領 (resume_host_result) と復旧照合は別経路で許可する。
+            return self._result(
+                status="held", reason_code=f"stopped:{stop}"[:120], role=role,
+                desired_target=None, actual_target=None,
+                job_id=job_id, stage_id=stage_id)
+        # PRE-C03: 業務キーは job_id + role + 入力ダイジェストから導出する。
+        # stage_id は追跡用で、変えても unknown / 完了 / 排他を回避できない。
+        if role == "review" and diff_id and diff_id not in prompt:
+            prompt = f"{prompt}\n[diff_id: {diff_id}]"
+        if not input_digest:
+            input_digest = hashlib.sha256(
+                f"{role}\n{prompt}".encode("utf-8")).hexdigest()
+        blocker = self._earlier_stage_blocker(
+            job_id, role, require_completed=require_prior_completed)
+        if blocker:
+            # 3工程は順番に完了させる: 前の工程が未完了の間は次を始めない
+            return self._result(
+                status="held", reason_code=blocker, role=role,
+                desired_target=None, actual_target=None,
+                job_id=job_id, stage_id=stage_id)
+        # 開始時に確認した親工程の完了IDを固定する (C-3)。完了時の照合に使う。
+        start = self._start_snapshot(job_id, role)
+        if start is None:
+            return self._result(
+                status="held", reason_code="stage_state_unreadable", role=role,
+                desired_target=None, actual_target=None,
+                job_id=job_id, stage_id=stage_id)
+        prior_unknown = self._unknown.get(
+            (job_id, role, body_digest(prompt)))
+        if prior_unknown is None:
+            # 同じ (job, 工程) で結果不明が残っている間は、本文が少し違っても
+            # (空白だけの変更など) 別業務として再送しない (Astra第6回前監査 P1-4)。
+            for (u_job, u_role, _u_digest), rec in self._unknown.items():
+                if u_job == job_id and u_role == role:
+                    prior_unknown = rec
+                    break
+        if prior_unknown is None and self.journal is not None:
+            # 再起動後も、送信後に結果不明の同一工程は再送しない (PRE-C03)。
+            try:
+                pending_ops = self.journal.unresolved_prefix(
+                    self._journal_prefix(job_id, role))
+            except Exception:
+                pending_ops = [self._journal_prefix(job_id, role) + "?"]
+            if pending_ops:
+                actual = pending_ops[0].rsplit(":", 1)[-1] or None
+                prior_unknown = {"desired_target": actual,
+                                 "actual_target": actual, "attempts": []}
         if prior_unknown is not None:
             # 送信後結果不明の同一ジョブ・工程は照合まで再送・代替しない。
             return self._result(
@@ -438,25 +1095,26 @@ class StageWorkflow:
                 job_id=job_id, stage_id=stage_id,
                 attempts=list(prior_unknown["attempts"]))
         cfg = copy.deepcopy(roles[role]) if isinstance(roles[role], dict) else {}
-        if cfg.get("enabled") is False and override is None:
+        if cfg.get("enabled") is False:
             # 追加工程は明示的に有効化したときだけ呼ぶ (設計 §3)。
+            # override では復活させない (今回限りの変更は担当の差し替えだけ)。
             return self._result(
                 status="held", reason_code="role_disabled", role=role,
                 desired_target=str(cfg["target"]) if cfg.get("target") else None,
                 actual_target=None, job_id=job_id, stage_id=stage_id)
-        if override is not None:
-            # 今回限りの変更。profile 本体は書き換えない。
-            if isinstance(override, str):
-                cfg["target"] = override
-            elif isinstance(override, dict):
-                cfg.update(copy.deepcopy(override))
+        # 今回限りの担当変更は、まずローカルに適用し検証が通った後で永続化する
+        # (不正な override を保存しない。P0-05 / 受入12)。
+        effective_override = override
+        if effective_override is None:
+            effective_override = self._load_job_override(job_id, role)
+        if effective_override is not None:
+            # profile 本体は書き換えない。計画 (model_setup plan) と同じ関数。
+            cfg = _apply_role_override(cfg, effective_override)
         desired = cfg.get("target")
         desired = str(desired) if desired else None
         on_unavailable = str(cfg.get("on_unavailable") or "ask")
         if on_unavailable not in ("ask", "wait", "fallback", "muse"):
             on_unavailable = "ask"
-        if role == "review" and diff_id and diff_id not in prompt:
-            prompt = f"{prompt}\n[diff_id: {diff_id}]"
         attempts: list[str] = []
 
         if desired is None:
@@ -464,6 +1122,29 @@ class StageWorkflow:
                 status="held", reason_code="unassigned", role=role,
                 desired_target=None, actual_target=None, job_id=job_id,
                 stage_id=stage_id, on_unavailable=on_unavailable)
+
+        # 同じ入力で完了済みの工程は、Muse直接指定を含めて再発行しない (P0-05)。
+        # 新しい入力の明示的な再発行 (input_digest が異なる) は区別する。
+        try:
+            completed_map = ((self._pending_snapshot()
+                              .get("completed_stages") or {})
+                             .get(job_id) or {})
+            done_rec = completed_map.get(role)
+        except Exception:
+            completed_map = {}
+            done_rec = {}  # 読めないときは保留
+        if done_rec is not None and role in CORE_ROLES and (
+                done_rec == {}
+                or self._completion_valid(done_rec, role, completed_map)):
+            same_input = bool(
+                not done_rec.get("input_digest")
+                or done_rec.get("input_digest") == input_digest)
+            if desired != MUSE_TARGET or same_input:
+                return self._result(
+                    status="held", reason_code="stage_already_completed",
+                    role=role, desired_target=desired, actual_target=None,
+                    job_id=job_id, stage_id=stage_id,
+                    on_unavailable=on_unavailable)
 
         if desired == MUSE_TARGET:
             block = self._distinct_block(role, desired, job_id)
@@ -473,11 +1154,20 @@ class StageWorkflow:
                     role=role, desired_target=desired, actual_target=None,
                     job_id=job_id, stage_id=stage_id,
                     on_unavailable=on_unavailable)
+            if override is not None:
+                self._save_job_override(job_id, role, override)
             return self._pending_host(
                 role=role, prompt=prompt, job_id=job_id, stage_id=stage_id,
                 input_digest=input_digest, diff_id=diff_id,
                 desired_target=desired, attempts=attempts,
                 on_unavailable=on_unavailable, effort=cfg.get("effort"))
+
+        if self.profile.get("muse_only"):
+            # muse_only: 外部候補・手動変更を含めて外部経路を閉じる。
+            return self._result(
+                status="held", reason_code="muse_only", role=role,
+                desired_target=desired, actual_target=None, job_id=job_id,
+                stage_id=stage_id, on_unavailable=on_unavailable)
 
         if desired not in self._candidates():
             return self._result(
@@ -492,17 +1182,29 @@ class StageWorkflow:
                 desired_target=desired, actual_target=None, job_id=job_id,
                 stage_id=stage_id, on_unavailable=on_unavailable)
 
+        if override is not None:
+            # 対応思考量を確認してから保存する (検証前に担当変更を保存しない。C-3)
+            if not self._effort_supported(desired, cfg.get("effort")):
+                return self._result(
+                    status="held", reason_code="unsupported_effort", role=role,
+                    desired_target=desired, actual_target=None, job_id=job_id,
+                    stage_id=stage_id, on_unavailable=on_unavailable)
+            self._save_job_override(job_id, role, override)
+
         attempts.append(desired)
         kind, payload = self._try_candidate(
             role=role, candidate_id=desired, effort=cfg.get("effort"),
-            prompt=prompt, job_id=job_id, stage_id=stage_id, diff_id=diff_id)
+            prompt=prompt, job_id=job_id, stage_id=stage_id, diff_id=diff_id,
+            data_tags=data_tags, input_digest=input_digest)
         if kind == "ok":
             return self._succeed(role=role, desired=desired, actual=desired,
                                  answer=payload, job_id=job_id,
                                  stage_id=stage_id, attempts=attempts,
-                                 on_unavailable=on_unavailable)
+                                 on_unavailable=on_unavailable,
+                                 input_digest=input_digest, diff_id=diff_id,
+                                 start=start)
         if kind == "unknown":
-            self._unknown[(job_id, stage_id)] = {
+            self._unknown[(job_id, role, body_digest(prompt))] = {
                 "desired_target": desired, "actual_target": desired,
                 "attempts": list(attempts)}
             return self._result(
@@ -511,10 +1213,14 @@ class StageWorkflow:
                 stage_id=stage_id, attempts=attempts,
                 on_unavailable=on_unavailable)
         if kind == "blocked":
+            # 停止中は Muse へも引き渡さない (P0-08)。
             # 料金不明・未許可課金・送信未許可では外部へ自動代替しない。
-            # on_unavailable="muse" の工程だけ Muse へ回す
-            # (外部送信も課金もしないため)。
-            if on_unavailable == "muse":
+            # on_unavailable="muse" の工程だけ Muse へ回す。
+            # Muse へ回してよい拒否は、送信許可の未取得 (T13) だけ。認証失効・
+            # 料金不明・同一性不明・承認拒否・ジャーナル異常・停止などは保留する
+            # (P0-04/P0-08: 限定的な引渡しを他の理由へ拡張しない)。
+            if on_unavailable == "muse" and payload == "send_not_approved" \
+                    and not self._stop_reason():
                 block = self._distinct_block(role, MUSE_TARGET, job_id)
                 if not block:
                     return self._pending_host(
@@ -586,15 +1292,17 @@ class StageWorkflow:
             kind, payload = self._try_candidate(
                 role=role, candidate_id=alt_target, effort=alt_effort,
                 prompt=prompt, job_id=job_id, stage_id=stage_id,
-                diff_id=diff_id)
+                diff_id=diff_id, data_tags=data_tags,
+                input_digest=input_digest)
             if kind == "ok":
                 return self._succeed(
                     role=role, desired=desired, actual=alt_target,
                     answer=payload, job_id=job_id, stage_id=stage_id,
                     attempts=attempts, on_unavailable=on_unavailable,
-                    reason_code=reason_code)
+                    reason_code=reason_code,
+                    input_digest=input_digest, diff_id=diff_id, start=start)
             if kind == "unknown":
-                self._unknown[(job_id, stage_id)] = {
+                self._unknown[(job_id, role, body_digest(prompt))] = {
                     "desired_target": desired, "actual_target": alt_target,
                     "attempts": list(attempts)}
                 return self._result(
@@ -602,7 +1310,15 @@ class StageWorkflow:
                     desired_target=desired, actual_target=alt_target,
                     job_id=job_id, stage_id=stage_id, attempts=attempts,
                     on_unavailable=on_unavailable)
-            # blocked / unavailable の代替先は次候補へ (各1回まで)
+            if kind == "blocked":
+                # 承認・許可・認証・停止による保留は、さらに別の候補へ進んでも
+                # 解決しない。ここで止める (承認拒否の後に次候補へ進まない)。
+                return self._result(
+                    status="held", reason_code=payload, role=role,
+                    desired_target=desired, actual_target=None, job_id=job_id,
+                    stage_id=stage_id, attempts=attempts,
+                    on_unavailable=on_unavailable)
+            # unavailable の代替先は次候補へ (各1回まで)
             last_reason = payload
         return self._result(
             status="held", reason_code="fallback_exhausted", role=role,
@@ -612,9 +1328,23 @@ class StageWorkflow:
 
     def _succeed(self, *, role: str, desired: str, actual: str, answer: str,
                  job_id: str, stage_id: str, attempts: list,
-                 on_unavailable: str, reason_code: str = "") -> dict:
-        if role == "implementation":
-            self.set_implementation_actual(actual, job_id=job_id)
+                 on_unavailable: str, reason_code: str = "",
+                 input_digest: str = "", diff_id: str = "",
+                 start: dict | None = None) -> dict:
+        if role in CORE_ROLES:
+            # 実担当と完了記録は同じ排他更新で保存する。開始時の親工程と
+            # 現在の正本が食い違う遅延結果は完了にしない (C-3)。
+            recorded = self._record_stage_done(
+                job_id, role, actual, input_digest=input_digest,
+                diff_id=diff_id, start=start)
+            if not recorded:
+                return self._result(
+                    status="held", reason_code="stale_parent_late_result",
+                    role=role, desired_target=desired, actual_target=None,
+                    job_id=job_id, stage_id=stage_id, attempts=attempts,
+                    on_unavailable=on_unavailable)
+            if role == "implementation":
+                self._implementation_actual[str(job_id)] = str(actual)
         return self._result(
             status="ok", reason_code=reason_code, role=role,
             desired_target=desired, actual_target=actual, job_id=job_id,
@@ -626,48 +1356,112 @@ class StageWorkflow:
                            job_id: str | None = None,
                            stage_id: str | None = None,
                            input_digest: str | None = None) -> dict:
-        record = self._pending.get(str(request_id))
-        if record is None:
-            persisted = self._pending_load().get(str(request_id))
-            if isinstance(persisted, dict):
-                record = dict(persisted)
-                self._pending[str(request_id)] = record
-        if record is None:
+        """Muse の結果を受け取る。再開は外部実行を一切しない (記録の更新だけ)。
+
+        pending → completed を排他的な条件付き更新で行う。空回答・別の利用者・
+        旧VM世代・旧設定版・期限切れ・別工程・古い入力は拒否し、消費しない。"""
+        request_id = str(request_id)
+        now = float(self._now_fn())
+        text = answer if isinstance(answer, str) else ""
+
+        def receive(data):
+            requests = data.setdefault("requests", {})
+            rec = requests.get(request_id)
+            if not isinstance(rec, dict):
+                return "unknown_request", None
+            if (job_id is not None and str(job_id) != rec["job_id"]) \
+                    or (stage_id is not None
+                        and str(stage_id) != rec["stage_id"]) \
+                    or (input_digest is not None
+                        and str(input_digest) != rec["input_digest"]):
+                return "request_mismatch", rec
+            if str(rec.get("user_id", "")) != self.user_id:
+                return "request_user_mismatch", rec
+            if rec.get("vm_id") and self.vm_id \
+                    and rec.get("vm_id") != self.vm_id:
+                return "request_vm_mismatch", rec
+            if rec.get("vm_generation") != self.vm_generation:
+                return "request_vm_mismatch", rec
+            if rec.get("state") == "completed":
+                return "duplicate_result", rec
+            if rec.get("state") == "superseded":
+                return "request_superseded", rec
+            expires_at = rec.get("expires_at")
+            if rec.get("state") != "pending" or (
+                    expires_at is not None and now > float(expires_at)):
+                rec["state"] = "expired"
+                return "request_expired", rec
+            if rec.get("revision") != self.revision:
+                return "request_revision_mismatch", rec
+            if not text.strip():
+                return "empty_answer", rec
+            blocker = self._earlier_stage_blocker(rec["job_id"], rec["role"], data)
+            if blocker:
+                return blocker, rec
+            if rec["role"] in CORE_ROLES:
+                started = rec.get("start_parents")
+                current_stages = (data.get("completed_stages") or {}).get(
+                    rec["job_id"]) or {}
+                if not isinstance(started, dict) \
+                        or self._parents_changed(started, current_stages):
+                    # 発行後に上流が再発行された遅延結果。完了にせず記録だけ残す。
+                    rec["state"] = "stale"
+                    data.setdefault("late_results", []).append({
+                        "job_id": rec["job_id"], "role": rec["role"],
+                        "request_id": request_id, "reason": "stale_parent",
+                        "at": now})
+                    return "stale_parent_late_result", rec
+            rec["state"] = "completed"
+            rec["completed_at"] = now
+            job_stages = data.setdefault("completed_stages", {}).setdefault(
+                rec["job_id"], {})
+            parent_ids = {}
+            if rec["role"] in CORE_ROLES:
+                idx = CORE_ROLES.index(rec["role"])
+                for earlier_role in CORE_ROLES[:idx]:
+                    prev = job_stages.get(earlier_role)
+                    if isinstance(prev, dict):
+                        parent_ids[earlier_role] = prev.get("completion_id")
+                for later in CORE_ROLES[idx + 1:]:
+                    job_stages.pop(later, None)
+            data["seq"] = int(data.get("seq") or 0) + 1
+            job_stages[rec["role"]] = {
+                    "completion_id": f"cmp-{rec['job_id']}-{rec['role']}-{data['seq']}",
+                    "actual_target": MUSE_TARGET,
+                    "model": "",
+                    "connection": "",
+                    "parent_completed_ids": parent_ids,
+                    "seq": data["seq"],
+                    "revision": rec.get("revision"),
+                    "input_digest": rec.get("input_digest"),
+                    "diff_id": rec.get("diff_id"),
+                    "issue_no": rec.get("issue_no"),
+                    "completed_at": now,
+                    "user_id": self.user_id,
+                    "vm_id": self.vm_id,
+                    "vm_generation": self.vm_generation,
+                }
+            if rec["role"] == "implementation":
+                # 実際の担当を永続化する (再起動後の独立レビュー判定に使う)
+                data.setdefault("actuals", {})[rec["job_id"]] = MUSE_TARGET
+            return "ok", rec
+
+        code, record = self._pending_update(receive)
+        if code == "unknown_request":
             return self._result(
                 status="held", reason_code="unknown_request", role="",
                 desired_target=None, actual_target=None,
                 job_id=str(job_id or ""), stage_id=str(stage_id or ""))
-        role, rec_job, rec_stage = record["role"], record["job_id"], record["stage_id"]
-        mismatch = (
-            (job_id is not None and str(job_id) != rec_job)
-            or (stage_id is not None and str(stage_id) != rec_stage)
-            or (input_digest is not None
-                and str(input_digest) != record["input_digest"]))
-        if mismatch:
-            # 別人・別工程・古い入力の結果は受け取らない (消費もしない)。
+        role, rec_job, rec_stage = (record["role"], record["job_id"],
+                                    record["stage_id"])
+        if code != "ok":
+            actual = MUSE_TARGET if code == "duplicate_result" else None
             return self._result(
-                status="held", reason_code="request_mismatch", role=role,
-                desired_target=record["desired_target"], actual_target=None,
+                status="held", reason_code=code, role=role,
+                desired_target=record["desired_target"], actual_target=actual,
                 job_id=rec_job, stage_id=rec_stage)
-        if record["state"] == "completed":
-            return self._result(
-                status="held", reason_code="duplicate_result", role=role,
-                desired_target=record["desired_target"],
-                actual_target=MUSE_TARGET, job_id=rec_job, stage_id=rec_stage)
-        expires_at = record.get("expires_at")
-        if record["state"] != "pending" or (
-                expires_at is not None
-                and float(self._now_fn()) > float(expires_at)):
-            record["state"] = "expired"
-            self._pending_save_record(record)
-            return self._result(
-                status="held", reason_code="request_expired", role=role,
-                desired_target=record["desired_target"], actual_target=None,
-                job_id=rec_job, stage_id=rec_stage)
-        record["state"] = "completed"
-        self._pending_save_record(record)
         if role == "implementation":
-            self.set_implementation_actual(MUSE_TARGET, job_id=rec_job)
+            self._implementation_actual[str(rec_job)] = MUSE_TARGET
         return self._result(
             status="ok", reason_code="", role=role,
             desired_target=record["desired_target"],
@@ -695,7 +1489,8 @@ class StageWorkflow:
             result = self.run_stage(
                 role, str(prompt), job_id=str(job_id), stage_id=role,
                 input_digest=digest,
-                diff_id=diff_id if role == "review" else "")
+                diff_id=diff_id if role == "review" else "",
+                require_prior_completed=True)
             stages[role] = result
             if result["status"] != "ok":
                 # 前工程が保留・失敗なら後続を呼ばない。

@@ -2,6 +2,7 @@
 
 禁止分類名のうち走査器が拾う字面は断片から組み立てる(_j)。
 """
+from agent_large.airoute.execgate import bind_action, mark_local
 import os
 import tempfile
 import unittest
@@ -280,8 +281,13 @@ class TestRunnerEnforcement(unittest.TestCase):
                             approval_store=self.store, approval_token=token)
         self.assertEqual(r["status"], "gate_hold")
         self.assertEqual(self.calls, [])
+        # 外部操作は業務上の操作IDを明示する (P0-07)
+        # 外部操作は元資源のリースと操作仕様が必須 (Astra第5回 C-1)
+        lease = self.runner.ledger.acquire_lease("res-ok", "w1", 600, now=NOW)
         r = self.runner.run("t-ok", {"v": 1}, self.effect, gate_action=action,
-                            approval_store=self.store, approval_token=token)
+                            approval_store=self.store, approval_token=token,
+                            operation_key=("public", "t-ok", "publish", "op-1"),
+                            lease=lease, spec_hash="spec-publish-v1")
         self.assertEqual(r["status"], "confirmed")
         self.assertEqual(self.calls, [1])
         r = self.runner.run("t-reuse", {"v": 2}, self.effect, gate_action=action,
@@ -299,7 +305,8 @@ class TestRouterEnforcement(unittest.TestCase):
         def executor(spec, prompt):
             self.calls.append(spec.key)
             return "answer"
-        self.router = Router(default_policy(), executor=executor, clock=lambda: NOW)
+        self.router = Router(default_policy(), executor=mark_local(executor),
+                             clock=lambda: NOW)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -328,14 +335,21 @@ class TestRouterEnforcement(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_bound_token_allows_executor_once(self):
-        action = {"action": "external_send", "destination": "external_ai", "payload": "q"}
+        # 承認は実行要求全体 (本人・工程・操作ID・接続・モデル・本文等) に束縛する (P0-02/P0-04)
+        from agent_large.airoute.execgate import bind_request
+        from agent_large.airoute.journal import OperationJournal
+        self.router.journal = OperationJournal(Path(self.tmp.name) / "j.json")
+        base = {"action": "external_send", "destination": "external_ai", "payload": "q"}
+        req = self.router.approval_request(
+            "question", "tier1", operation_id="op-reg-1", gate_action=base)
+        action = bind_request(base, req)
         token = self.store.issue_for_action(action, "外部送信", now=NOW - 1)
         out = self.router.run("question", gate_action=action, approval_store=self.store,
-                              approval_token=token)
+                              approval_token=token, operation_id="op-reg-1")
         self.assertEqual(out.status, "ok")
         self.assertEqual(len(self.calls), 1)
         again = self.router.run("question", gate_action=action, approval_store=self.store,
-                                approval_token=token)
+                                approval_token=token, operation_id="op-reg-1")
         self.assertEqual(again.status, "held")
         self.assertEqual(len(self.calls), 1)
 

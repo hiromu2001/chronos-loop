@@ -11,8 +11,8 @@ from __future__ import annotations
 import math
 import statistics
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from typing import Iterable, Optional, Sequence
+from datetime import date, datetime, timedelta
+from typing import Iterable, Mapping, Optional, Sequence
 
 from .classify import Classification, NudgeCounts, count_nudges
 from .outcomes import NightOutcome, OutcomeVerdict
@@ -35,6 +35,22 @@ class Metric:
             return f"{self.name}: {UNMEASURED}"
         v = int(self.value) if float(self.value).is_integer() else round(self.value, 3)
         return f"{self.name}: {v}{self.unit}"
+
+
+def _iso_date(value, name: str) -> date:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} は YYYY-MM-DD 形式の文字列: {value!r}")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} は YYYY-MM-DD 形式: {value!r}") from exc
+
+
+def _non_negative(value, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} は0以上の有限数: {value!r}")
+    return float(value)
 
 
 def _percentile(sorted_vals: Sequence[float], q: float) -> float:
@@ -66,6 +82,10 @@ def aggregate_kpi(
     now: Optional[datetime] = None,
     start_latencies_sec: Sequence[float] = (),
     safety_counters: Optional[dict[str, int]] = None,
+    user_work_minutes: Optional[Mapping[str, float]] = None,
+    observed_dates: Optional[Iterable[str]] = None,
+    window: Optional[Sequence[str]] = None,
+    oversights: Optional[int] = None,
 ) -> KpiReport:
     # classifications=None は入力ログなし（未測定）。[] は観測済みで0件。
     measured_nudges = classifications is not None
@@ -105,7 +125,15 @@ def aggregate_kpi(
         metrics.append(Metric("夜間検証済み成果(直近7夜平均)", None, "件/晩"))
         metrics.append(Metric("ゼロ成果の夜数(直近7夜)", None, "夜"))
 
-    counted = {v.outcome_id for v in verdicts if v.counted}
+    # R13: 同一成果に矛盾した重複判定 (counted=True と False) があれば拒否する。
+    verdict_by_id: dict[str, bool] = {}
+    for v in verdicts:
+        oid = v.outcome_id
+        flag = bool(v.counted)
+        if oid in verdict_by_id and verdict_by_id[oid] != flag:
+            raise ValueError(f"矛盾した重複判定を検出: outcome_id={oid!r}")
+        verdict_by_id[oid] = flag
+    counted = {oid for oid, flag in verdict_by_id.items() if flag}
     eligible = adopted = 0
     if now is not None:
         seen_ids: set[str] = set()
@@ -139,5 +167,49 @@ def aggregate_kpi(
                  "機密流出・禁止操作", "睡眠中の誤通知"):
         val = None if safety_counters is None else safety_counters.get(name)
         metrics.append(Metric(name, val, "件"))
+
+    # --- 採用成果の絶対件数 (率だけでなく件数でも見る) ---
+    if now is not None and (eligible or adopted):
+        metrics.append(Metric("採用成果数", float(adopted), "件"))
+        metrics.append(Metric("採用判定対象数", float(eligible), "件"))
+    else:
+        metrics.append(Metric("採用成果数", None, "件"))
+        metrics.append(Metric("採用判定対象数", None, "件"))
+
+    # --- 本人の作業時間: 日付→分。未入力は未測定で、0分と偽らない ---
+    if user_work_minutes:
+        days = {_iso_date(k, "user_work_minutes の日付"):
+                _non_negative(v, "user_work_minutes の値")
+                for k, v in user_work_minutes.items()}
+        total = sum(days.values())
+        metrics.append(Metric("本人の作業時間(合計)", total, "分"))
+        metrics.append(Metric("本人の作業時間(記録日平均)",
+                              total / len(days), "分/日"))
+    else:
+        metrics.append(Metric("本人の作業時間(合計)", None, "分"))
+        metrics.append(Metric("本人の作業時間(記録日平均)", None, "分/日"))
+
+    # --- 観測日数と未観測日数: 窓と観測日の両方がある時だけ ---
+    if window is not None and observed_dates is not None:
+        if len(window) != 2:
+            raise ValueError("window は [開始日, 終了日] の2要素")
+        start, end = _iso_date(window[0], "window[0]"), _iso_date(window[1], "window[1]")
+        if end < start:
+            raise ValueError("window の終了日が開始日より前です")
+        span = (end - start).days + 1
+        seen = {d for d in (_iso_date(x, "observed_dates の日付")
+                            for x in observed_dates) if start <= d <= end}
+        metrics.append(Metric("観測日数", float(len(seen)), "日"))
+        metrics.append(Metric("未観測日数", float(span - len(seen)), "日"))
+    else:
+        metrics.append(Metric("観測日数", None, "日"))
+        metrics.append(Metric("未観測日数", None, "日"))
+
+    # --- 見落とし: 本人が気づいた見落としの件数。未入力は未測定 ---
+    if oversights is None:
+        metrics.append(Metric("見落とし件数", None, "件"))
+    else:
+        metrics.append(Metric("見落とし件数",
+                              _non_negative(oversights, "oversights"), "件"))
 
     return KpiReport(counts, metrics)

@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from ..contracts.types import sha256_hex
+from ..publish.excludes import private_store_path
 
 
 @dataclass
@@ -41,8 +42,10 @@ class TranscriptRecord:
 class TranscriptStore:
     """原文を <root>/<id>-prompt.md / <id>-answer.md + index.jsonl に保存。"""
 
-    def __init__(self, root):
-        self.root = Path(root)
+    def __init__(self, root, *, trusted_root=None):
+        # PRE-C09: 保存先は信頼済み非公開ルート配下だけ。未指定は拒否。
+        self.root = private_store_path(root, "transcripts",
+                                       trusted_root=trusted_root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.index_path = self.root / "index.jsonl"
 

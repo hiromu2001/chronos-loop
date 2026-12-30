@@ -116,11 +116,26 @@ class TestSandbox(unittest.TestCase):
 
 class TestRegistry(unittest.TestCase):
     def _registry_with_card(self, token="user-secret-token", sha=SHA):
-        reg = SkillRegistry(hashlib.sha256(token.encode()).hexdigest())
+        # 安全側更新 (Astra第5回 C-6): 共通トークンは使わず、カードごとの
+        # 承認 (トークンのハッシュ + 承認主体) だけで有効化できる。
+        reg = SkillRegistry()
+        tok_hash = hashlib.sha256(token.encode()).hexdigest()
         c = cand(sha=sha)
         audit = audit_source(BENIGN, "MIT", ("fs:tmp",))
-        sandbox = SandboxTester().run(BENIGN, audit)
-        card = reg.approval_card(c, audit, sandbox)
+        # 安全側の期待値更新: 承認カード・有効化は候補SHAとソース一式SHA、
+        # 発行済みカードのID (card_id) を必須とする。結果は変更不能で、
+        # 候補SHAは試験の実行時に渡す (P0-09)。
+        sandbox = SandboxTester().run(BENIGN, audit, candidate_sha=c.sha)
+        self.bundle = sandbox.bundle_sha256
+        # 安全側更新 (P0-09): file_audits (対象全ファイルの監査) が必須。
+        # 安全側更新 (PRE-C05): bundle_files 実体が必須
+        card = reg.approval_card(c, audit, sandbox,
+                                 expected_bundle_sha256=sandbox.bundle_sha256,
+                                 file_audits={"skill.py": audit},
+                                 bundle_files={"skill.py": BENIGN},
+                                 card_approval_token_hash=tok_hash,
+                                 card_approver="test-user")
+        self.card_id = card["card_id"]
         return reg, c, card
     def test_card_contents(self):
         _, _, card = self._registry_with_card()
@@ -131,24 +146,47 @@ class TestRegistry(unittest.TestCase):
         with self.assertRaises(PermissionError):
             reg.activate("demo")
         with self.assertRaises(PermissionError):
-            reg.activate("demo", "wrong-token")
+            reg.activate("demo", "wrong-token", expected_sha=SHA,
+                         expected_bundle_sha256=self.bundle,
+                         card_id=self.card_id)
+        # 正しい承認トークンでも、SHA・ソース一式SHAの指定が無ければ有効化しない
+        with self.assertRaises(PermissionError):
+            reg.activate("demo", "user-secret-token")
         self.assertIsNone(reg.active("demo"))
     def test_activate_and_rollback_to_disabled(self):
         reg, c, _ = self._registry_with_card()
-        reg.activate("demo", "user-secret-token")
+        reg.activate("demo", "user-secret-token", expected_sha=SHA,
+                     expected_bundle_sha256=self.bundle,
+                     card_id=self.card_id,
+                     bundle_files={"skill.py": BENIGN})
         self.assertEqual(reg.active("demo").status, "active")
         out = reg.on_anomaly("demo", "error-rate spike")
         self.assertTrue(out["disabled"])
         self.assertIsNone(reg.active("demo"))
-        self.assertEqual(c.status, "disabled")
+        # 安全側更新 (P0-09): レジストリは不変スナップショットを保持するため
+        # 呼出側が持つ元の cand オブジェクトの status は外部から連動しない。
+        self.assertEqual(c.status, "approved-pending")
     def test_rollback_to_previous_version(self):
         reg, _, _ = self._registry_with_card()
-        reg.activate("demo", "user-secret-token")
+        reg.activate("demo", "user-secret-token", expected_sha=SHA,
+                     expected_bundle_sha256=self.bundle,
+                     card_id=self.card_id,
+                     bundle_files={"skill.py": BENIGN})
         # 新版カード→有効化→異常で前版へ
         c2 = cand(sha="b" * 40)
         audit = audit_source(BENIGN, "MIT", ("fs:tmp",))
-        reg.approval_card(c2, audit, SandboxTester().run(BENIGN, audit))
-        reg.activate("demo", "user-secret-token")
+        sb2 = SandboxTester().run(BENIGN, audit, candidate_sha=c2.sha)
+        card2 = reg.approval_card(c2, audit, sb2,
+                                  expected_bundle_sha256=sb2.bundle_sha256,
+                                  file_audits={"skill.py": audit},
+                                  bundle_files={"skill.py": BENIGN},
+                                  card_approval_token_hash=hashlib.sha256(
+                                      b"user-secret-token").hexdigest(),
+                                  card_approver="test-user")
+        reg.activate("demo", "user-secret-token", expected_sha="b" * 40,
+                     expected_bundle_sha256=sb2.bundle_sha256,
+                     card_id=card2["card_id"],
+                     bundle_files={"skill.py": BENIGN})
         self.assertEqual(reg.active("demo").sha, "b" * 40)
         prev = reg.rollback("demo")
         self.assertEqual(prev.sha, SHA)

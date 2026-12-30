@@ -180,9 +180,9 @@ class TestKillSwitch(unittest.TestCase):
         self.assertTrue(self.ks.check("study", "skill-b")[0])  # 他分野は継続
         self.ks.trip("global", reason="緊急停止")
         self.assertFalse(self.ks.check("study")[0])
-        self.assertTrue(self.ks.clear("global"))
+        self.assertTrue(self.ks.clear("global", expected_generation=self.ks.generation()))
         self.assertTrue(self.ks.check("study")[0])
-        self.assertFalse(self.ks.clear("global"))  # 冪等
+        self.assertFalse(self.ks.clear("global", expected_generation=0))  # 冪等
 
     def test_trip_idempotent_keeps_first_reason(self):
         self.ks.trip("domain", "routine", reason="初回")

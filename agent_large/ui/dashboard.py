@@ -45,7 +45,8 @@ class ApprovalCard:
     title: str
     payload: dict = field(default_factory=dict)
     risk: str = ""
-    # gate=要承認 / user_fact=要回答 / reconcile=照合待ち / other=その他要判断
+    # gate=要承認 / user_fact=要回答 / reconcile=照合待ち / recovery=回復待ち
+    # (実行主体がいない dispatching) / other=その他要判断
     kind: str = "other"
     task_id: str = ""
 
@@ -88,6 +89,32 @@ def _empty_counts() -> dict[str, int]:
     return {s: 0 for s in TASK_STATES}
 
 
+def apply_domain_labels(dashboard: dict, labels) -> dict:
+    """設定ファイルの分野表示名 (domains.local.json の label) を画面データへ反映する。
+
+    分野IDは変えず、表示ラベルだけを置き換える (R14)。一覧・朝夜ダイジェスト・
+    JSON が同じ dashboard から作られるので、ここで1回反映すれば全出力に効く。
+    未知の分野ID・設定にない分野はそのまま。"""
+    mapping = {str(k): str(v) for k, v in dict(labels or {}).items()
+               if isinstance(v, str) and v.strip()}
+
+    def walk(node):
+        if isinstance(node, dict):
+            domain = node.get("domain")
+            if isinstance(domain, str) and domain in mapping:
+                if "domain_label" in node:
+                    node["domain_label"] = mapping[domain]
+                if "label" in node:
+                    node["label"] = mapping[domain]
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+    walk(dashboard)
+    return dashboard
+
+
 def build_dashboard(
     tasks: list[TaskItem] | None = None,
     approvals: list[ApprovalCard] | None = None,
@@ -96,6 +123,8 @@ def build_dashboard(
     disabled_domains: list[str] | None = None,
     kpis: dict[str, dict] | None = None,
     warnings: list[str] | None = None,
+    stop_reasons: list[str] | None = None,
+    proposals: list[dict] | None = None,
 ) -> dict:
     """一覧画面データを生成する。
 
@@ -112,6 +141,18 @@ def build_dashboard(
     unknown_disabled = [d for d in (disabled_domains or []) if d not in DOMAIN_IDS]
     kpis = kpis or {}
     warnings = list(warnings or [])
+    # 停止理由は朝報の先頭に出す (長さだけ制限し、黙って落とさない)
+    stop_reasons = [str(r)[:200] for r in (stop_reasons or []) if str(r).strip()]
+    # 分野アダプタの提案 (設定の閾値が効いた結果)。本文ペイロードは受け取らない
+    proposal_rows = [
+        {"domain": str(p.get("domain", "")),
+         "domain_label": DOMAIN_LABELS.get(str(p.get("domain", "")),
+                                           str(p.get("domain", ""))),
+         "action": str(p.get("action", "")),
+         "rationale": str(p.get("rationale", ""))[:200],
+         "priority": float(p.get("priority", 0.0)),
+         "gate": str(p.get("gate", ""))}
+        for p in (proposals or [])]
 
     def night_dict(n: NightResult) -> dict:
         return {"domain": n.domain,
@@ -154,7 +195,8 @@ def build_dashboard(
         else:
             unknown_state_count += 1
     unknown_tasks = [t for t in tasks if t.domain not in DOMAIN_IDS]
-    approval_by_kind = {"gate": 0, "user_fact": 0, "reconcile": 0, "other": 0}
+    approval_by_kind = {"gate": 0, "user_fact": 0, "reconcile": 0,
+                        "recovery": 0, "other": 0}
     for a in approvals:
         approval_by_kind[a.kind if a.kind in approval_by_kind else "other"] += 1
 
@@ -182,6 +224,9 @@ def build_dashboard(
             "warnings": warnings,
             "warning_count": len(warnings),
             # 障害分野は最上段（事前レビュー修正Dと連動）
+            "stop_reasons": stop_reasons,
+            "proposals": proposal_rows,
+            "proposal_count": len(proposal_rows),
             "disabled_domains": [
                 {"domain": d, "label": DOMAIN_LABELS[d]} for d in disabled
             ] + [{"domain": d, "label": d} for d in unknown_disabled],

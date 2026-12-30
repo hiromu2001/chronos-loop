@@ -13,12 +13,22 @@ from unittest import mock
 
 from agent_large.airoute import (
     MUSE_TARGET, AdapterRegistry, ExecutorResult, ProfileError,
-    ProfileStore, StageWorkflow, recommend, same_model,
+    ProfileStore, recommend, same_model,
     validate_profile, validate_recommendation,
 )
 from agent_large.airoute import discovery
+from tests.consent_helper import StageWorkflow as _StageWorkflow
 from agent_large.local_loop import doctor
 from agent_large.publish import extract_clean
+
+
+def StageWorkflow(*args, **kwargs):  # noqa: N802
+    """単段の隔離試験用: 工程順の強制を明示的に外す (P0-05)。
+
+    本番の既定は strict_order=True。ここでは1工程だけを単独で試すため、
+    試験側が明示的に外している (工程順そのものの試験は別ファイルで strict)。"""
+    kwargs.setdefault("strict_order", False)
+    return _StageWorkflow(*args, **kwargs)
 
 ROOT = Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location(
@@ -208,7 +218,8 @@ class ProbeConsentTest(DiscoveryTestBase):
         self.assertEqual(code, 0)
         self.assertEqual(calls, ["codex"])  # 選んでいない系統は調べない
         entries = result["detection"]["entries"]
-        self.assertEqual(entries["claude"]["reason_code"], "not_selected")
+        # 選んでいない系統は通常出力にも載せない (受入16)
+        self.assertNotIn("claude", entries)
 
     def test_t6_local_probe_is_single_use_and_expires(self):
         self.fake.install("codex")
@@ -291,13 +302,19 @@ class VerifyAndSendGateTest(DiscoveryTestBase):
 
         def status_probe(realpath, connection_id, profile):
             probe_calls.append(realpath)
-            return {"status": status}
+            # 安全側更新 (P0-03): 接続単位の ready は配布されないため候補別に返す
+            cands = {cid: status for cid, c in (profile.get("candidates") or {}).items()
+                     if isinstance(c, dict) and c.get("connection") == connection_id}
+            return {"status": status, "candidates": cands}
 
         registry.register(
             "codex", lambda spec, prompt: ExecutorResult(
                 status="ok", answer="外部の成果", sent=True),
             family="chatgpt", executables=("codex",),
-            status_probe=status_probe)
+            status_probe=status_probe,
+            # 対応思考量が不明のままでは実行しない (P0-03) ため、試験用の
+            # 接続は対応する思考量を明示する。
+            supported_efforts=("low", "medium", "high", "xhigh"))
         return registry
 
     def _detect_and_apply(self, registry):
@@ -359,7 +376,7 @@ class VerifyAndSendGateTest(DiscoveryTestBase):
         result, code = self.op(
             "run-stage", {"role": "design", "prompt": "設計して",
                           "job_id": "job-1"}, executors=executors,
-            host_consent=["send:codex"])
+            registry=registry, host_consent=["send:codex"])
         self.assertEqual((code, result["status"]), (0, "ok"))
         self.assertEqual(result["result"]["answer"], "外部の成果")
 
@@ -602,6 +619,7 @@ class ExportImportTest(DiscoveryTestBase):
                               "prompt": "実装して", "job_id": "job-1"})
         store = ProfileStore(self.root, "default")
         store.save_runtime({"candidates": {"a": "ready"}})
+        store.save_pending({"requests": {}})  # 工程順の厳格化で run-stage は書かない
         for path in store.local_state_paths.values():
             self.assertTrue(path.exists(), path)
 
@@ -692,7 +710,10 @@ class ExtraGateTest(DiscoveryTestBase):
                        "b": lambda s, p: calls.append("b") or "y"},
             runtime={"a": "ready", "b": "ready"},
             send_approved={"codex", "two"},
-            identity_check=lambda cid: False if cid == "a" else True)
+            identity_check=lambda cid: False if cid == "a" else True,
+            journal=__import__("agent_large.airoute.journal",
+                               fromlist=["OperationJournal"]).OperationJournal(
+                self.root / "j-bin.json"))
         result = wf.run_stage("design", "x", job_id="job-1")
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["actual_target"], "b")
@@ -700,6 +721,7 @@ class ExtraGateTest(DiscoveryTestBase):
 
     def test_unknown_result_never_goes_to_muse(self):
         from agent_large.airoute import UnknownResultError
+        from agent_large.airoute.journal import OperationJournal
         profile = codex_profile(on_unavailable="muse")
 
         def boom(spec, prompt):
@@ -707,7 +729,8 @@ class ExtraGateTest(DiscoveryTestBase):
 
         wf = StageWorkflow(profile, executors={"a": boom},
                            runtime={"a": "ready"},
-                           send_approved={"codex"})
+                           send_approved={"codex"},
+                           journal=OperationJournal(self.root / "j-muse.json"))
         result = wf.run_stage("design", "x", job_id="job-1")
         self.assertEqual(result["reason_code"], "unknown_result")
         self.assertNotIn("handoff", result)

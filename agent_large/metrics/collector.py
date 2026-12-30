@@ -88,7 +88,8 @@ def snapshot(queue_path: str | Path | None = None,
     # KPI: 実測が注入されたものだけ数える。未注入は未測定（None）。
     allowed = {"classifications", "observation_days",
                "baseline_nudges_per_day", "nightly_counted", "outcomes",
-               "verdicts", "start_latencies_sec", "safety_counters"}
+               "verdicts", "start_latencies_sec", "safety_counters",
+               "user_work_minutes", "observed_dates", "window", "oversights"}
     unknown = set(kpi_inputs) - allowed
     if unknown:
         raise TypeError(f"unknown kpi inputs: {sorted(unknown)}")
@@ -99,6 +100,92 @@ def snapshot(queue_path: str | Path | None = None,
         m.name for m in report.metrics if not m.measured)
     record["kpi_inputs_present"] = sorted(kpi_inputs)
     return record
+
+
+# 継続入力ファイル (JSON) で受け付ける実測 (R13: 催促分類・採用成果も対応)。
+_FILE_KPI_KEYS = {"observation_days", "baseline_nudges_per_day",
+                  "nightly_counted", "start_latencies_sec", "safety_counters",
+                  "user_work_minutes", "observed_dates", "window", "oversights",
+                  "classifications", "outcomes", "verdicts"}
+
+
+def _strict_bool(value, name: str, *, allow_none: bool = False):
+    """真偽値は bool だけを受け付ける。文字列 "false" や 0/1 を変換しない (R13)。"""
+    if value is None and allow_none:
+        return None
+    if type(value) is not bool:
+        raise ValueError(f"{name} は true / false (真偽値) でなければならない: {value!r}")
+    return value
+
+
+def load_kpi_inputs(path: str | Path) -> dict:
+    """実測入力ファイルを読む。未知キー・不正な型は黙って捨てず拒否する。"""
+    from .kpi import NightOutcome, OutcomeVerdict
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("kpi 入力は JSON オブジェクト")
+    unknown = set(raw) - _FILE_KPI_KEYS
+    if unknown:
+        raise ValueError(f"未知の kpi 入力キー: {sorted(unknown)}")
+    out = dict(raw)
+    if "outcomes" in out:
+        if not isinstance(out["outcomes"], list):
+            raise ValueError("outcomes は list")
+        converted = []
+        for item in out["outcomes"]:
+            if not isinstance(item, dict):
+                raise ValueError("outcomes の各要素は dict")
+            ts = item.get("presented_at")
+            if isinstance(ts, str) and ts:
+                ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            converted.append(NightOutcome(
+                outcome_id=str(item["outcome_id"]),
+                presented_at=ts,
+                adopted=_strict_bool(item.get("adopted"), "adopted",
+                                     allow_none=True),
+                adoption_evidence=_strict_bool(
+                    item.get("adoption_evidence", False),
+                    "adoption_evidence")))
+        ids = [o.outcome_id for o in converted]
+        if len(ids) != len(set(ids)):
+            raise ValueError("outcomes に重複した outcome_id がある")
+        out["outcomes"] = converted
+    if "verdicts" in out:
+        if not isinstance(out["verdicts"], list):
+            raise ValueError("verdicts は list")
+        converted_v = []
+        for item in out["verdicts"]:
+            if not isinstance(item, dict):
+                raise ValueError("verdicts の各要素は dict")
+            converted_v.append(OutcomeVerdict(
+                outcome_id=str(item["outcome_id"]),
+                counted=_strict_bool(item.get("counted", False), "counted")))
+        known = {o.outcome_id for o in out.get("outcomes") or ()}
+        for v in converted_v:
+            # 成果・判定の対応検証: 存在しない成果への判定は拒否する
+            if "outcomes" in out and v.outcome_id not in known:
+                raise ValueError(
+                    f"verdicts が未知の outcome_id を参照している: {v.outcome_id}")
+        out["verdicts"] = converted_v
+    if "classifications" in out and out["classifications"] is not None:
+        from .classify import Classification, NudgeCategory
+        if not isinstance(out["classifications"], list):
+            raise ValueError("classifications は list")
+        converted_c = []
+        for item in out["classifications"]:
+            if not isinstance(item, dict):
+                raise ValueError("classifications の各要素は dict")
+            cat_raw = item.get("category")
+            try:
+                cat = NudgeCategory(cat_raw)
+            except ValueError as exc:
+                raise ValueError(f"未知の催促分類: {cat_raw!r}") from exc
+            converted_c.append(Classification(
+                message_id=str(item["message_id"]),
+                category=cat,
+                matched=item.get("matched")))
+        out["classifications"] = converted_c
+    return out
 
 
 def record_snapshot(state_path: str | Path = DEFAULT_STATE, **kwargs) -> dict:
@@ -166,8 +253,13 @@ def main(argv: list[str] | None = None) -> int:
                     help="未指定かつ台帳指定時はキューを開かない")
     ap.add_argument("--ledger-db", default=None)
     ap.add_argument("--state", default=str(DEFAULT_STATE))
+    ap.add_argument("--kpi-input", default=None,
+                    help="実測入力 (JSON): 作業時間・観測日・見落とし等。"
+                         "未指定の項目は未測定のまま")
     args = ap.parse_args(argv)
-    result = record_snapshot(args.state, queue_path=args.queue, ledger_db=args.ledger_db)
+    kpi_inputs = load_kpi_inputs(args.kpi_input) if args.kpi_input else {}
+    result = record_snapshot(args.state, queue_path=args.queue,
+                             ledger_db=args.ledger_db, **kpi_inputs)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 

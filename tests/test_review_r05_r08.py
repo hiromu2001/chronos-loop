@@ -2,6 +2,7 @@
 
 外部送信・課金・公開は行わない。実行器はすべてローカルのモック。
 """
+from agent_large.airoute.execgate import mark_local
 import json
 import multiprocessing as mp
 import subprocess
@@ -20,6 +21,10 @@ from agent_large.publish.extractor import extract_clean
 from agent_large.publish.package import build_public_package, publish, PublishRefused
 from agent_large.safety import ApprovalTokenStore, KillSwitch
 from agent_large.ui.live import dashboard_from_queue
+
+
+OP = ("public", "x", "publish", "op-1")  # 外部操作の明示的な操作ID
+SPEC = "spec-publish-v1"  # 外部操作の操作仕様 (必須)
 
 
 def _append_many(root, prefix, count):
@@ -41,6 +46,10 @@ class R05ApprovalAndRouteTest(unittest.TestCase):
         self.runner = TwoPhaseRunner(self.db, clock=self.clock)
         self.calls = []
 
+    def _lease(self):
+        # 外部操作は元資源のリースと操作仕様が必須 (Astra第5回 C-1)
+        return self.db.acquire_lease("res-x", "w1", 10000, now=self.t)
+
     def work(self):
         self.calls.append("work")
         return {"id": "ok"}
@@ -49,10 +58,12 @@ class R05ApprovalAndRouteTest(unittest.TestCase):
         store = ApprovalTokenStore(self.root / "approvals")
         action = {"action": "publish", "destination": "public",
                   "payload": {"v": 1}}
+        lease = self._lease()
         for _ in range(2):
             token = store.issue_for_action(action, "公開", now=self.t)
             self.runner.run("x", "v", self.work, gate_action=action,
-                            approval_store=store, approval_token=token)
+                            approval_store=store, approval_token=token,
+                            operation_key=OP, lease=lease, spec_hash=SPEC)
         self.assertEqual(self.calls, ["work"])
         self.assertEqual(store.pending_count(now=self.t), 1)
 
@@ -80,13 +91,15 @@ class R05ApprovalAndRouteTest(unittest.TestCase):
                   "payload": {"v": 1}}
         tokens = [store.issue_for_action(action, "公開", now=self.t)
                   for _ in range(4)]
+        lease = self._lease()
 
         def run_one(tok):
             runner = TwoPhaseRunner(
                 Ledger(str(self.root / "db.sqlite"), clock=self.clock),
                 clock=self.clock)
             runner.run("x", "v", self.work, gate_action=action,
-                       approval_store=store, approval_token=tok)
+                       approval_store=store, approval_token=tok,
+                       operation_key=OP, lease=lease, spec_hash=SPEC)
 
         threads = [threading.Thread(target=run_one, args=(t,))
                    for t in tokens]
@@ -99,7 +112,7 @@ class R05ApprovalAndRouteTest(unittest.TestCase):
 
     def test_t19_required_model_not_in_chain_holds_without_calls(self):
         router = Router(default_policy(),
-                        executor=lambda spec, prompt: self.calls.append(spec.key),
+                        executor=mark_local(lambda spec, prompt: self.calls.append(spec.key)),
                         clock=self.clock)
         out = router.run("review", task_kind="standard_coding_tests",
                          crossing=True)
@@ -110,7 +123,8 @@ class R05ApprovalAndRouteTest(unittest.TestCase):
         pool = ResourcePool([{"name": "tier1", "remaining_pct": 90,
                               "locked": True}], clock=self.clock)
         router = Router(default_policy(), pool=pool,
-                        executor=lambda spec, prompt: self.calls.append(spec.key) or "ok",
+                        executor=mark_local(
+                            lambda spec, prompt: self.calls.append(spec.key) or "ok"),
                         clock=self.clock)
         out = router.run("review", task_kind="crossing_pre_review",
                          crossing=True, cost_pct=0.0)
@@ -132,7 +146,7 @@ class R05ApprovalAndRouteTest(unittest.TestCase):
         pool = ResourcePool([{"name": "tier1", "remaining_pct": 90,
                               "locked": True}], clock=self.clock)
         engine = DialogueEngine(
-            lambda p, prompt: self.calls.append(p.name) or "ok",
+            mark_local(lambda p, prompt: self.calls.append(p.name) or "ok"),
             pool=pool, clock=self.clock)
         participants = [Participant("a", model_key="tier1", role="designer"),
                         Participant("b", model_key="tier2", role="critic")]
@@ -159,7 +173,7 @@ class R06StopTest(unittest.TestCase):
         ks = KillSwitch(self.root)
         ks.trip("domain", "dev", reason="a")
         first = ks.generation()
-        ks.clear("domain", "dev")
+        ks.clear("domain", "dev", expected_generation=first)
         ks.trip("domain", "dev", reason="b")
         self.assertGreater(ks.generation(), first)
 
@@ -169,9 +183,12 @@ class R06StopTest(unittest.TestCase):
         night.report_failure(datetime(2030, 1, 1, 23), "dev", "test")
         self.assertFalse(KillSwitch(self.root).check("dev")[0])
         self.assertFalse(night.is_domain_enabled("dev"))
-        # 明示確認でのみ解除
+        # 明示確認と期待世代でのみ解除
         self.assertFalse(night.reenable("dev", confirmed=False))
-        self.assertTrue(night.reenable("dev", confirmed=True))
+        self.assertFalse(night.reenable("dev", confirmed=True))
+        self.assertTrue(night.reenable(
+            "dev", confirmed=True,
+            expected_generation=KillSwitch(self.root).generation()))
         self.assertTrue(night.is_domain_enabled("dev"))
 
     def test_t27_corrupt_stop_state_fails_closed_and_is_preserved(self):

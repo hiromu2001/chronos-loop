@@ -2,6 +2,7 @@
 
 架空データ・一時ディレクトリのみ。外部送信・課金・公開はしない。
 """
+from agent_large.kernel.runner import NotApplied
 import hashlib
 import json
 import os
@@ -134,9 +135,25 @@ class TestR02Reconcile(Case):
         self.assertEqual(self.calls, [])
 
     def test_failed_retry_is_new_attempt_with_history(self):
-        self.unknown()
-        self.r.reconcile("x", "v", lambda: False)
-        retry = self.r.run("x", "v", self.work)
+        # P0-01: リースに束縛した実行を、新しい世代が束縛済みの証明で照合する
+        old = self.db.acquire_lease("res", "old", 10)
+        self.r.run("x", "v", lambda: (_ for _ in ()).throw(TimeoutError()),
+                   lease=old)
+        self.t[0] += 100.0  # 元の保持者のリース失効
+        new = self.db.acquire_lease("res", "new", 60)
+        eff = self.r.get_effect("x", "v")
+        # 安全側更新 (P0-01 第4回): 外部操作は元処理の終了確認に加え、
+        # 外部側で未適用であることの確認 (external_final_response) が必須。
+        verified = TwoPhaseRunner(
+            self.db, clock=lambda: self.t[0],
+            proof_verifiers={"original_terminated": lambda p, row: True,
+                             "external_final_response": lambda p, row: True})
+        verified.reconcile(
+            "x", "v",
+            lambda: NotApplied.for_effect("original_terminated", "t", eff),
+            lease=new)
+        # 再試行も元の資源の有効な新世代のリースが必須
+        retry = self.r.run("x", "v", self.work, lease=new)
         self.assertEqual(retry["status"], "confirmed")
         self.assertEqual(retry["attempts"], 2)
         types = [e["type"] for e in self.db.list_events("x")]
@@ -204,6 +221,19 @@ class TestR03Identity(Case):
 
 
 class TestR04Evidence(Case):
+    def setUp(self):
+        super().setUp()
+        # 実行前に完了条件を固定する (P0-06)。固定が無い完了は拒否される。
+        self.db.pin_run("x", run_id="r1", attempt_no=1, input_version="v1",
+                        spec_hash="s1",
+                        required=[{"path": "proof.txt", "kind": "file"}])
+
+    def pinned(self, **kw):
+        attrs = {"task_id": "x", "run_id": "r1", "attempt_no": 1,
+                 "input_version": "v1", "spec_hash": "s1"}
+        attrs.update(kw)
+        return self.proof(**attrs)
+
     def proof(self, name="proof.txt", body=b"abc", **kw):
         path = self.root / name
         path.write_bytes(body)
@@ -224,7 +254,13 @@ class TestR04Evidence(Case):
 
     def test_valid_evidence_done_once_and_recorded(self):
         self.db.transition("x", "running")
-        done = self.db.transition("x", "done", evidence=self.proof(),
+        # 安全側更新 (PRE-C02): pin 対応の confirmed 実行記録を実際に作る
+        # C-4: pin は実行した操作自身に束縛する (run の pin= で一度だけ束縛)
+        TwoPhaseRunner(self.db, clock=lambda: self.t[0]).run(
+            "x", "v1", lambda: {"ok": True}, spec_hash="s1",
+            pin={"run_id": "r1", "input_version": "v1", "spec_hash": "s1",
+                 "required": [{"path": "proof.txt", "kind": "file"}]})
+        done = self.db.transition("x", "done", evidence=self.pinned(),
                                   expected_input_version=None)
         self.assertEqual(done["state"], "done")
         records = self.db.list_evidence_records("x")
@@ -239,18 +275,18 @@ class TestR04Evidence(Case):
         self.assertEqual(self.db.revision(), rev)
 
     def test_rejects_empty_changed_other_task_outside_and_mixed(self):
-        self.reject(self.proof(body=b""))
-        good = self.proof()
+        self.reject(self.pinned(body=b""))
+        good = self.pinned()
         (self.root / "proof.txt").write_bytes(b"abd")  # 1バイト変更
         self.reject(good)
-        self.reject(self.proof(task_id="other"))
+        self.reject(self.pinned(task_id="other"))
         outside = Path(self.tmp.name).parent / "outside-proof.txt"
         outside.write_bytes(b"abc")
         self.addCleanup(lambda: outside.unlink(missing_ok=True))
-        ev = self.proof()
+        ev = self.pinned()
         ev[0]["path"] = str(outside)
         self.reject(ev)
-        mixed = self.proof() + self.proof(name="bad.txt", verified=False)
+        mixed = self.pinned() + self.proof(name="bad.txt", verified=False)
         self.reject(mixed)
 
     def test_evidence_spec_required_and_binding(self):
@@ -262,10 +298,22 @@ class TestR04Evidence(Case):
         self.db.transition("y", "running")
         body = json.dumps({"score": 0.5}).encode()
         ev = self.proof(name="result.json", body=body, kind="json")
-        with self.assertRaises(EvidenceRequired):  # input_version 欠落
+        # P0-06 (第3回): タスクの evidence_spec だけでは自動完了できない
+        # (実行ID・試行番号・入力版・仕様ハッシュを実行開始時に固定する pin が必須)。
+        ev[0]["input_version"] = "v1"
+        with self.assertRaises(EvidenceRequired):
             self.db.transition("y", "done", evidence=ev)
+        self.db.pin_run("y", run_id="ry", attempt_no=1, input_version="v1",
+                        spec_hash="sh", required=[{"kind": "json",
+                                                   "path": "result.json"}])
+        ev[0].update({"task_id": "y", "run_id": "ry", "attempt_no": 1,
+                      "spec_hash": "sh"})
         ev[0]["input_version"] = "v1"
         ev[0]["schema"] = {"score": {"type": "number", "min": 0, "max": 1}}
+        TwoPhaseRunner(self.db, clock=lambda: self.t[0]).run(
+            "y", "v1", lambda: {"ok": True}, spec_hash="sh",
+            pin={"run_id": "ry", "input_version": "v1", "spec_hash": "sh",
+                 "required": [{"kind": "json", "path": "result.json"}]})
         self.assertEqual(
             self.db.transition("y", "done", evidence=ev)["state"], "done")
         self.assertEqual(self.db.list_evidence_records("y")[0]["input_version"],

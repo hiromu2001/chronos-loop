@@ -458,6 +458,8 @@ class HobbyAdapter(DomainAdapter):
 
     config: budget, notify_threshold
     入力: offers=[{id, base_price, fees=[...] または fees_total, usable}]
+    usable は真偽値のみ。欠測 (キーなし/None) は「在庫・購入可否が未確認」で、
+    購入候補・通知の対象にせず、確認待ち (confirm_availability) にする。
     """
     domain_id = "hobby"
 
@@ -475,20 +477,31 @@ class HobbyAdapter(DomainAdapter):
             offers.append({"id": _item_id(offer, f"offer-{i}"),
                            "base_price": base,
                            "total_cost": total_cost(base, fee_list),
+                           # 欠測は肯定扱いしない (None=未確認)
                            "usable": require_bool(
-                               offer, "usable", default=True)})
-        usable = [o for o in offers if o["usable"]]
+                               offer, "usable", default=None)})
+        usable = [o for o in offers if o["usable"] is True]
         usable.sort(key=lambda o: (o["total_cost"], o["id"]))
+        unconfirmed = sorted(o["id"] for o in offers if o["usable"] is None)
         metrics = {"offer_count": float(len(offers)),
                    "usable_offer_count": float(len(usable)),
+                   "unconfirmed_offer_count": float(len(unconfirmed)),
                    "cheapest_total": usable[0]["total_cost"] if usable else None}
-        return metrics, {"offers": offers, "usable_offers": usable}
+        return metrics, {"offers": offers, "usable_offers": usable,
+                         "unconfirmed_offer_ids": unconfirmed}
 
     def _propose(self, obs):
         out: list[ActionProposal] = []
         usable = obs.fields.get("usable_offers") or []
+        unconfirmed = obs.fields.get("unconfirmed_offer_ids") or []
+        if unconfirmed:
+            out.append(self.make_proposal(
+                "confirm_availability",
+                "usable is missing for some offers; confirm availability before "
+                "any notification or purchase",
+                60.0, {"offer_ids": list(unconfirmed)}, ("availability_record",)))
         if not usable:
-            if obs.metric("offer_count", 0.0):
+            if obs.metric("offer_count", 0.0) and not unconfirmed:
                 out.append(self.make_proposal(
                     "keep_watching", "offers exist but none are usable; keep watching",
                     25.0, {}, ("watch_record",)))

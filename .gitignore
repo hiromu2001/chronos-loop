@@ -1,6 +1,9 @@
 # 生成元: agent_large/publish/excludes.py (クリーン抽出と同じ一覧)。
 # 手で編集せず `python3 -m agent_large.publish.excludes --write .gitignore` で再生成。
 .aws/
+.chronos-artifacts/
+.chronos-evidence/
+.chronos-private/
 .git/
 .gnupg/
 .mypy_cache/
@@ -13,6 +16,7 @@ agent-large-live/
 agent-large-shadow/
 approvals/
 dashboard/
+dialogue-logs/
 logs/
 metrics-out/
 node_modules/
@@ -24,6 +28,8 @@ private_overlay/
 quickstart-out/
 runtime/
 shadow-state/
+skill-cache/
+skill-fetch/
 state/
 transcripts/
 venv/
@@ -68,6 +74,26 @@ switch-state.json
 switch-drill.json
 baseline-14d.*
 next-actions.shadow.md
+disabled.json
+DISABLED
+DISABLED.fullauto
+DISABLED.domain.*
+DISABLED.skill.*
+.killswitch-generation
+.killswitch.lock
+.profile.lock
+meta.local.*
+operation-journal*
+pending.local.*
+dialogue-*.json*
+dialogue-*.md
+*-prompt.md
+*-answer.md
+stop-*.json
+manifest-*.json
+skill-manifest*.json
+*.evidence.json
+.chronos-ledger-registry.json
 episodic.jsonl
 semantic.json
 procedural.json

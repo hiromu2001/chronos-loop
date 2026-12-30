@@ -46,6 +46,11 @@ def scan(qtext, now):
 '''
 
 
+def _ref_sha(ops):
+    import hashlib
+    return hashlib.sha256((ops / "queue-advance.py").read_bytes()).hexdigest()
+
+
 class ProdShadowTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -60,8 +65,17 @@ class ProdShadowTest(unittest.TestCase):
 
     def test_cycle_prod_unchanged_and_agreement(self):
         before = (self.ops / "work-queue.md").read_bytes()
-        r = run_cycle(self.ops, self.state, NOW)
+        # 参照実装は事前承認したSHAと一致するバイト列だけを隔離して実行する
+        r = run_cycle(self.ops, self.state, NOW,
+                      approved_reference_sha256=_ref_sha(self.ops))
         self.assertEqual(before, (self.ops / "work-queue.md").read_bytes())
+        self.assertEqual(r.reference_status, "ok")
+        self.assertTrue(r.effects_measured)
+        self.assertEqual(r.reference_effects, [])
+        # 試験用の最小ops環境には本番の経路がないため routes_missing だけが残る
+        # (経路欠落は失敗理由に反映される。R16 第3回)
+        self.assertEqual([x.split(":")[0] for x in r.failure_reasons()],
+                         ["routes_missing"])
         self.assertTrue(r.prod_unchanged)
         self.assertTrue(r.replica_ok)
         self.assertEqual(r.queue_rows, 3)
@@ -71,8 +85,10 @@ class ProdShadowTest(unittest.TestCase):
         self.assertTrue((self.state / "next-actions.shadow.md").is_file())
 
     def test_ledger_idempotent_same_minute(self):
-        run_cycle(self.ops, self.state, NOW)
-        r2 = run_cycle(self.ops, self.state, NOW)
+        approved = _ref_sha(self.ops)
+        run_cycle(self.ops, self.state, NOW, approved_reference_sha256=approved)
+        r2 = run_cycle(self.ops, self.state, NOW,
+                       approved_reference_sha256=approved)
         self.assertFalse(r2.ledger_appended)
         lines = (self.state / "shadow-ledger.jsonl").read_text().splitlines()
         self.assertEqual(len(lines), 1)

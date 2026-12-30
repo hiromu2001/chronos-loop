@@ -1,6 +1,7 @@
 """統合・障害試験 (レビュー §11): 7分野×3入力版、競合、強制終了6地点×3、ロールバック。
 架空データのみ。本番状態には触れない。"""
-import os, signal, subprocess, sys, tempfile, threading, unittest
+from agent_large.kernel.runner import NotApplied
+import os, signal, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -89,6 +90,7 @@ class TestConcurrency(unittest.TestCase):
 KILL_CHILD = r'''
 import os, signal, sys
 sys.path.insert(0, sys.argv[1])
+import unittest, tests, tests.lift_child  # 試験専用の経路で外部実行の保留を解く (子プロセス)
 from pathlib import Path
 from agent_large.kernel import Ledger, TwoPhaseRunner
 point, db, marker = sys.argv[2], sys.argv[3], Path(sys.argv[4])
@@ -97,21 +99,25 @@ def kill():
     os.kill(os.getpid(), signal.SIGKILL)
 if point == "intent":
     # intent記録後に死ぬ: effect内でmarkerを書かず死ぬ代わりに例外経路ではなく強制終了
-    runner.run("t", {"v": 1}, lambda: kill())
+    lease = led.acquire_lease("t", "worker", 60)
+    runner.run("t", {"v": 1}, lambda: kill(), lease=lease)
 elif point == "effect_received":
     def eff():
         marker.write_text("received")
         kill()
-    runner.run("t", {"v": 1}, eff)
+    lease = led.acquire_lease("t", "worker", 60)
+    runner.run("t", {"v": 1}, eff, lease=lease)
 elif point == "confirmed":
-    runner.run("t", {"v": 1}, lambda: {"ok": 1})
+    lease = led.acquire_lease("t", "worker", 60)
+    runner.run("t", {"v": 1}, lambda: {"ok": 1}, lease=lease)
     kill()
 elif point == "started":
     # 実行開始記録後: 開始印を書いてから死ぬ（受領印なし＝成否不明）
     def eff_started():
         marker.with_suffix(".started").write_text("started")
         kill()
-    runner.run("t", {"v": 1}, eff_started)
+    lease = led.acquire_lease("t", "worker", 60)
+    runner.run("t", {"v": 1}, eff_started, lease=lease)
 elif point == "evidence_saved":
     # 証拠保存後・台帳確定前: 成果物ファイルとそのshaを保存して死ぬ
     import hashlib, json
@@ -120,7 +126,8 @@ elif point == "evidence_saved":
         marker.write_bytes(data)
         marker.with_suffix(".sha").write_text(hashlib.sha256(data).hexdigest())
         kill()
-    runner.run("t", {"v": 1}, eff_evidence)
+    lease = led.acquire_lease("t", "worker", 60)
+    runner.run("t", {"v": 1}, eff_evidence, lease=lease)
 elif point == "projection":
     # 投影後: 確定＋work-queue投影を書いてから死ぬ
     led.create_task("t", "task t", domain="dev")
@@ -137,10 +144,15 @@ class TestKillRecovery(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as td:
                     db = str(Path(td) / "db.sqlite"); marker = Path(td) / "marker"
                     proc = subprocess.run(
-                        [sys.executable, "-c", KILL_CHILD, ops_dir, point, db, str(marker)],
+                        [sys.executable, "-B", "-c", KILL_CHILD, ops_dir, point, db, str(marker)],
                         capture_output=True, timeout=60)
                     self.assertEqual(proc.returncode, -signal.SIGKILL)
-                    led = Ledger(db); runner = TwoPhaseRunner(led)
+                    # 子プロセスはSIGKILL済み (subprocess.run が終了を確認)。その確認を
+                    # 元処理の終了検証器とする (P0-01: 検証器なしでは未適用にしない)。
+                    led = Ledger(db)
+                    runner = TwoPhaseRunner(led, proof_verifiers={
+                        "original_terminated": lambda p, row: True,
+                        "external_final_response": lambda p, row: not marker.exists()})
                     calls = []
                     result = runner.run("t", {"v": 1},
                                         lambda: calls.append(1) or {"ok": 2})
@@ -152,9 +164,14 @@ class TestKillRecovery(unittest.TestCase):
                         self.assertIn(result["status"], ("needs_reconcile", "unknown"))
                         self.assertEqual(calls, [])
                         # 回復担当が新しいリースで引き継いで照合する (R02)
+                        # 強制終了した元の保持者のリース期限後に引き継ぐ (P0-01)
+                        eff = runner.get_effect("t", {"v": 1})
                         rec = runner.reconcile(
-                            "t", {"v": 1}, lambda: marker.exists(),
-                            lease=led.acquire_lease("t", "recovery", 60))
+                            "t", {"v": 1}, lambda: (True if marker.exists() else
+                                 NotApplied.for_effect(
+                                     "original_terminated", "sigkill", eff)),
+                            lease=led.acquire_lease(
+                                "t", "recovery", 60, now=time.time() + 120))
                         self.assertIn(rec["status"], ("confirmed", "failed"))
                     self.assertTrue(led.verify_chain()["ok"])
 
@@ -165,7 +182,7 @@ class TestKillRecoveryRemainingPoints(unittest.TestCase):
         ops_dir = str(Path(__file__).resolve().parents[1])
         db = str(Path(td) / "db.sqlite"); marker = Path(td) / "marker"
         proc = subprocess.run(
-            [sys.executable, "-c", KILL_CHILD, ops_dir, point, db, str(marker)],
+            [sys.executable, "-B", "-c", KILL_CHILD, ops_dir, point, db, str(marker)],
             capture_output=True, timeout=60)
         self.assertEqual(proc.returncode, -signal.SIGKILL, proc.stderr.decode()[-500:])
         return db, marker
@@ -176,16 +193,29 @@ class TestKillRecoveryRemainingPoints(unittest.TestCase):
                 db, marker = self._run_child("started", td)
                 self.assertTrue(marker.with_suffix(".started").exists())
                 self.assertFalse(marker.exists())  # 受領印なし
-                led = Ledger(db); runner = TwoPhaseRunner(led)
+                # 子プロセスはSIGKILL済み (subprocess.run が終了を確認)。その確認を
+                # 元処理の終了検証器とする (P0-01: 検証器なしでは未適用にしない)。
+                led = Ledger(db)
+                runner = TwoPhaseRunner(led, proof_verifiers={
+                    "original_terminated": lambda p, row: True,
+                    "external_final_response": lambda p, row: not marker.exists()})
                 calls = []
                 result = runner.run("t", {"v": 1}, lambda: calls.append(1) or {"ok": 2})
                 self.assertEqual(result["status"], "needs_reconcile")
                 self.assertEqual(calls, [])  # 危険な再実行0
+                eff = runner.get_effect("t", {"v": 1})
+                recovery = led.acquire_lease("t", "recovery", 60,
+                                             now=time.time() + 120)
                 rec = runner.reconcile(
-                    "t", {"v": 1}, lambda: marker.exists(),
-                    lease=led.acquire_lease("t", "recovery", 60))
+                    "t", {"v": 1},
+                    lambda: (True if marker.exists() else
+                             NotApplied.for_effect(
+                                 "original_terminated", "sigkill", eff)),
+                    lease=recovery)
                 self.assertEqual(rec["status"], "failed")  # 未受領が確定→再試行可能
-                retry = runner.run("t", {"v": 1}, lambda: {"ok": 3})
+                # 再試行も元の資源の有効な新世代のリースが必須 (P0-01)
+                retry = runner.run("t", {"v": 1}, lambda: {"ok": 3},
+                                   lease=recovery)
                 self.assertEqual(retry["status"], "confirmed")
                 self.assertTrue(led.verify_chain()["ok"])
 
@@ -194,7 +224,12 @@ class TestKillRecoveryRemainingPoints(unittest.TestCase):
         for _ in range(3):
             with tempfile.TemporaryDirectory() as td:
                 db, marker = self._run_child("evidence_saved", td)
-                led = Ledger(db); runner = TwoPhaseRunner(led)
+                # 子プロセスはSIGKILL済み (subprocess.run が終了を確認)。その確認を
+                # 元処理の終了検証器とする (P0-01: 検証器なしでは未適用にしない)。
+                led = Ledger(db)
+                runner = TwoPhaseRunner(led, proof_verifiers={
+                    "original_terminated": lambda p, row: True,
+                    "external_final_response": lambda p, row: not marker.exists()})
                 calls = []
                 result = runner.run("t", {"v": 1}, lambda: calls.append(1) or {"ok": 2})
                 self.assertEqual(result["status"], "needs_reconcile")
@@ -202,13 +237,16 @@ class TestKillRecoveryRemainingPoints(unittest.TestCase):
                 # 保存済み成果を再検証（sha一致）してから照合確定する
                 def check():
                     if not marker.exists():
-                        return False
+                        return NotApplied.for_effect(
+                            "original_terminated", "sigkill",
+                            runner.get_effect("t", {"v": 1}))
                     digest = hashlib.sha256(marker.read_bytes()).hexdigest()
                     return (digest == marker.with_suffix(".sha").read_text(),
                             {"evidence_sha256": digest})
                 rec = runner.reconcile(
                     "t", {"v": 1}, check,
-                    lease=led.acquire_lease("t", "recovery", 60))
+                    lease=led.acquire_lease("t", "recovery", 60,
+                                            now=time.time() + 120))
                 self.assertEqual(rec["status"], "confirmed")
                 self.assertEqual(rec["result"]["evidence_sha256"],
                                  marker.with_suffix(".sha").read_text())
@@ -221,7 +259,12 @@ class TestKillRecoveryRemainingPoints(unittest.TestCase):
         for _ in range(3):
             with tempfile.TemporaryDirectory() as td:
                 db, marker = self._run_child("projection", td)
-                led = Ledger(db); runner = TwoPhaseRunner(led)
+                # 子プロセスはSIGKILL済み (subprocess.run が終了を確認)。その確認を
+                # 元処理の終了検証器とする (P0-01: 検証器なしでは未適用にしない)。
+                led = Ledger(db)
+                runner = TwoPhaseRunner(led, proof_verifiers={
+                    "original_terminated": lambda p, row: True,
+                    "external_final_response": lambda p, row: not marker.exists()})
                 self.assertTrue(led.verify_projection(str(marker)))
                 calls = []
                 result = runner.run("t", {"v": 1}, lambda: calls.append(1) or {"ok": 2})
@@ -301,7 +344,7 @@ class TestFaultInjection(unittest.TestCase):
                 disabled_domains=disabled)
             text = build_digest(dash, "morning", "12/30")
             self.assertIn("停止中", text.splitlines()[1])  # 結論行が最上段
-            ks.clear("domain", "research")
+            ks.clear("domain", "research", expected_generation=ks.generation())
             ok, _ = ks.check(domain="research")
             self.assertTrue(ok)
 

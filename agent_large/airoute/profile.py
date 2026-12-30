@@ -12,6 +12,7 @@ import json
 import os
 import re
 import tempfile
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -33,6 +34,7 @@ ROLE_MODES = ("manual", "muse_recommended")
 SCHEMA_VERSION = 1
 
 __all__ = [
+    "apply_role_override", "effective_job_profile",
     "CORE_ROLES", "EXTRA_ROLES", "ALL_ROLES", "MUSE_TARGET",
     "PREFERENCES", "BILLING_VALUES", "ON_UNAVAILABLE_VALUES", "ROLE_MODES",
     "EFFORTS", "SCHEMA_VERSION",
@@ -545,12 +547,46 @@ def _candidate_block_reason(profile: dict, cand_id: str):
     return "billing_unknown"  # unknown / null は実行保留
 
 
-def execution_plan(profile, ready=None, *, ready_candidates=None) -> dict:
+def apply_role_override(cfg: dict, override) -> dict:
+    """今回限りの担当変更を工程設定へ適用した新しい設定を返す (T20〜T21)。
+
+    計画 (execution_plan) と実行 (StageWorkflow.run_stage) が同じ関数で
+    ジョブの有効設定を作る。担当の差し替え (文字列) か、target / effort 等の
+    上書き (辞書) だけを受け付け、enabled は上書きしない。"""
+    out = copy.deepcopy(cfg) if isinstance(cfg, dict) else {}
+    if isinstance(override, str):
+        out["target"] = override
+    elif isinstance(override, dict):
+        out.update({k: v for k, v in copy.deepcopy(override).items()
+                    if k != "enabled"})
+    return out
+
+
+def effective_job_profile(profile: dict, pending: dict | None,
+                          job_id) -> tuple[dict, str | None]:
+    """ジョブの有効な設定と実装の実担当 (あれば) を返す。
+
+    保存済みのジョブ別 override を設定へ反映する。計画も実行も同じ入力を
+    この関数へ渡すことで、独立レビュー判定が食い違わない。"""
+    base = copy.deepcopy(profile)
+    pending = pending if isinstance(pending, dict) else {}
+    overrides = (pending.get("job_overrides") or {}).get(str(job_id)) or {}
+    roles = base.get("roles")
+    if isinstance(roles, dict) and isinstance(overrides, dict):
+        for role, override in overrides.items():
+            if role in roles:
+                roles[role] = apply_role_override(roles[role], override)
+    actual = (pending.get("actuals") or {}).get(str(job_id))
+    return base, (str(actual) if actual else None)
+
+
+def execution_plan(profile, ready=None, *, ready_candidates=None,
+                   actual_implementation: str | None = None) -> dict:
     """設定から実行計画を作る。
 
     ready (候補ID集合) を指定すると、その候補だけを実行可能とみなす。
     billing=unknown・未許可 metered・無効化・未準備の候補は unavailable に
-    入り、policy_dict の経路には含まれない。effort=null は medium で代替し、
+    入り、policy_dict の経路には含まれない。effort=null はそのまま保持し、
     effort_specified=False で「指定なし」を保持する。
     """
     prof = validate_profile(profile, allow_incomplete=True)
@@ -565,7 +601,8 @@ def execution_plan(profile, ready=None, *, ready_candidates=None) -> dict:
     models: dict = {}
     task_routes: dict = {}
 
-    impl_target = (prof["roles"].get("implementation") or {}).get("target")
+    impl_target = actual_implementation if actual_implementation is not None \
+        else (prof["roles"].get("implementation") or {}).get("target")
 
     for role in ALL_ROLES:
         entry = prof["roles"].get(role)
@@ -584,8 +621,7 @@ def execution_plan(profile, ready=None, *, ready_candidates=None) -> dict:
                               else "external" if target else None),
             # Muse の思考量は指定なし (null) をそのまま保持する
             # (ホストの思考量はこの仕組みから操作できないため)。
-            "effort": effort if target == MUSE_TARGET or effort is not None
-                      else "medium",
+            "effort": effort,
             "effort_specified": effort is not None,
             "mode": entry.get("mode", "manual"),
             "on_unavailable": entry.get("on_unavailable", "ask"),
@@ -595,19 +631,28 @@ def execution_plan(profile, ready=None, *, ready_candidates=None) -> dict:
             unavailable.append({"role": role, "target": None,
                                 "reason": "unassigned"})
             continue
+        # 独立レビュー必須時は Muse であっても同一性判定を省略しない (T20〜T21)。
+        # 計画と実行で同じ判定・同じ理由コードを返す。
+        distinct_reason = None
+        if prof.get("require_distinct_reviewer") and role == "review" \
+                and impl_target and (target == MUSE_TARGET or entry.get("enabled", True)):
+            same = same_model(prof, impl_target, target)
+            if same is True:
+                distinct_reason = "reviewer_not_distinct"
+            elif same is None:
+                distinct_reason = "reviewer_identity_unknown"
         if target == MUSE_TARGET:
-            muse_roles.append(role)
+            if distinct_reason is not None:
+                unavailable.append({"role": role, "target": target,
+                                    "reason": distinct_reason})
+            else:
+                muse_roles.append(role)
             continue
         reason = None
         if not entry.get("enabled", True):
             reason = "disabled"
-        elif prof.get("require_distinct_reviewer") and role == "review" \
-                and impl_target:
-            same = same_model(prof, impl_target, target)
-            if same is True:
-                reason = "distinct_reviewer_required"
-            elif same is None:
-                reason = "distinct_reviewer_unknown"
+        elif distinct_reason is not None:
+            reason = distinct_reason
         if reason is None:
             reason = _candidate_block_reason(prof, target)
         if reason is None and ready_set is not None and target not in ready_set:
@@ -621,7 +666,11 @@ def execution_plan(profile, ready=None, *, ready_candidates=None) -> dict:
         models.setdefault(key, {
             "cli": conn["adapter"],
             "model": cand["model"],
-            "effort": effort if effort is not None else "medium",
+            # 思考量が未指定 (None) なら medium に変換せず、そのまま渡す
+            "effort": effort,
+            # 実際の共有契約 (接続) の単位で利用枠を合算する。思考量や
+            # 名義が違っても同じ契約なら同じ枠を消費する。
+            "quota_group": cand["connection"],
         })
         task_routes[role] = {"chain": [key]}
 
@@ -799,6 +848,9 @@ class ProfileStore:
         with self._locked():
             _, current_revision = self._current_revision(
                 path, allow_incomplete=allow_incomplete)
+            if current_revision is not None and expected_revision is None:
+                raise RevisionConflict(
+                    "expected_revision が必須: 既存設定の上書きは元にした版が要る")
             if expected_revision is not None:
                 effective_current = current_revision if current_revision is not None else 0
                 if expected_revision != effective_current:
@@ -849,6 +901,20 @@ class ProfileStore:
             self._atomic_write(self.runtime_path, copy.deepcopy(data))
         return copy.deepcopy(data)
 
+    def update_runtime(self, fn):
+        """確認済み状態の読取・判定・書込みを1つの排他的な更新として行う (P0-03)。
+
+        fn(data) は data (dict) を直接書き換え、結果を返す。fn の中で
+        この store の排他処理を呼ばないこと。"""
+        with self._locked():
+            raw = self._read_json(self.runtime_path)
+            if raw is not None and not isinstance(raw, dict):
+                raise ProfileError("runtime.local.json: 辞書であること")
+            data = raw if raw is not None else {}
+            result = fn(data)
+            self._atomic_write(self.runtime_path, data)
+        return result
+
     def clear_runtime(self) -> None:
         with self._locked():
             try:
@@ -875,6 +941,58 @@ class ProfileStore:
             self._atomic_write(self.local_state_paths[name],
                                copy.deepcopy(data))
         return copy.deepcopy(data)
+
+    def update_local_state(self, name: str, fn):
+        """VM内状態の読取・判定・更新を1つの排他的な更新として行う。
+
+        fn(data) は data (dict) を直接書き換え、結果を返す。fn の中で
+        この store を呼ばないこと (ロックが入れ子になるため)。"""
+        path = self.local_state_paths[name]
+        with self._locked():
+            raw = self._read_json(path)
+            if raw is not None and not isinstance(raw, dict):
+                raise ProfileError(f"{path.name}: 辞書であること")
+            data = raw if raw is not None else {}
+            result = fn(data)
+            self._atomic_write(path, data)
+        return result
+
+    # -- VM世代 (import で入れ替わるたびに増える。結果・許可の取り違え防止) ----
+    @property
+    def meta_path(self) -> Path:
+        return self.dir / "meta.local.json"
+
+    def _load_or_init_meta(self) -> dict:
+        raw = self._read_json(self.meta_path)
+        meta = dict(raw) if isinstance(raw, dict) else {}
+        if not isinstance(meta.get("vm_generation"), int):
+            meta["vm_generation"] = 0
+        if not isinstance(meta.get("vm_id"), str) or not meta["vm_id"]:
+            meta["vm_id"] = uuid.uuid4().hex
+        return meta
+
+    def vm_id(self) -> str:
+        """VM間で重複しないストア識別子 (P0-05)。"""
+        raw = self._read_json(self.meta_path)
+        if isinstance(raw, dict) and isinstance(raw.get("vm_id"), str) \
+                and raw["vm_id"]:
+            return raw["vm_id"]
+        with self._locked():
+            meta = self._load_or_init_meta()
+            self._atomic_write(self.meta_path, meta)
+            return meta["vm_id"]
+
+    def vm_generation(self) -> int:
+        raw = self._read_json(self.meta_path)
+        if isinstance(raw, dict) and isinstance(raw.get("vm_generation"), int):
+            return raw["vm_generation"]
+        return 0
+
+    def _bump_vm_generation_locked(self) -> int:
+        meta = self._load_or_init_meta()
+        meta["vm_generation"] = int(meta["vm_generation"]) + 1
+        self._atomic_write(self.meta_path, meta)
+        return meta["vm_generation"]
 
     def clear_local_state(self, name: str | None = None) -> None:
         names = [name] if name else list(self.local_state_paths)
@@ -927,9 +1045,34 @@ class ProfileStore:
         _scan_credential_keys(data)  # 認証情報らしきキーは黙って落とさず拒否
         cleaned = _strip_export_fields(copy.deepcopy(data))
         cleaned["allow_metered"] = False
-        saved = self._save(self.profile_path, cleaned, expected_revision,
-                           allow_incomplete=False)
-        # runtime / discovery / consent / pending は持ち込まない。
-        # origin=detected の接続も not_probed として扱い直す。
-        self.clear_local_state()
+        normalized = validate_profile(cleaned, allow_incomplete=False)
+        with self._locked():
+            # 取込・VM世代の更新・VM内状態の削除を1つの排他区間で行う。
+            # 取込の途中で古い許可・確認状態を使った実行が割り込まない。
+            _, current_revision = self._current_revision(
+                self.profile_path, allow_incomplete=False)
+            if current_revision is not None and expected_revision is None:
+                raise RevisionConflict(
+                    "expected_revision が必須: 既存設定の上書きは元にした版が要る")
+            if expected_revision is not None:
+                if isinstance(expected_revision, bool) \
+                        or not isinstance(expected_revision, int) \
+                        or expected_revision < 0:
+                    raise ProfileError("expected_revision: 0以上の整数または None")
+                effective = current_revision if current_revision is not None else 0
+                if expected_revision != effective:
+                    raise RevisionConflict(
+                        f"revision 競合: expected={expected_revision} "
+                        f"current={effective}")
+            base = current_revision if current_revision is not None \
+                else normalized["revision"]
+            normalized["revision"] = base + 1
+            self._bump_vm_generation_locked()
+            for key in self.local_state_paths:
+                try:
+                    self.local_state_paths[key].unlink()
+                except FileNotFoundError:
+                    pass
+            self._atomic_write(self.profile_path, normalized)
+            saved = copy.deepcopy(normalized)
         return saved

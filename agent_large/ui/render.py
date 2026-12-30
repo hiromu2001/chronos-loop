@@ -45,7 +45,7 @@ _CSS = (
 def _approval_html(a: dict) -> str:
     sha = _e(a["payload_sha"])
     kind = {"gate": "要承認", "user_fact": "要回答",
-            "reconcile": "照合待ち"}.get(a.get("kind", "other"), "要判断")
+            "reconcile": "照合待ち", "recovery": "回復待ち"}.get(a.get("kind", "other"), "要判断")
     return (
         f"<li>[{_e(kind)}]【{_e(a['domain_label'])}】{_e(a['title'])}"
         + (f"／リスク: {_e(a['risk'])}" if a.get("risk") else "")
@@ -69,6 +69,8 @@ def render_html(dashboard: dict, title: str = "一覧画面") -> str:
 
     # オーバービュー
     parts.append("<section><h2>全分野オーバービュー</h2>")
+    for reason in ov.get("stop_reasons") or []:
+        parts.append(f'<p class="disabled">⚠️停止理由: {_e(reason)}</p>')
     for d in ov["disabled_domains"]:
         parts.append(f'<p class="disabled">⚠️【{_e(d["label"])}】障害のため停止中</p>')
     c = ov["counts"]
@@ -85,6 +87,13 @@ def render_html(dashboard: dict, title: str = "一覧画面") -> str:
     if ov.get("unknown_domain_task_count"):
         parts.append(f'<p class="disabled">⚠️分野不明{ov["unknown_domain_task_count"]}件'
                      "（総数には含みます）</p>")
+    if ov.get("proposals"):
+        parts.append("<h3>提案（設定の閾値で決まります）</h3><ul>")
+        for pr in ov["proposals"]:
+            gate = "" if pr["gate"] in ("", "ALLOW") else f"（ゲート: {_e(pr['gate'])}）"
+            parts.append(f"<li>【{_e(pr['domain_label'])}】{_e(pr['action'])}"
+                         f" — {_e(pr['rationale'])}{gate}</li>")
+        parts.append("</ul>")
     if ov.get("night_result_count") is None:
         parts.append("<h3>夜間成果（未測定）</h3><ul>")
     else:

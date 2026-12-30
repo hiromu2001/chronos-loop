@@ -5,12 +5,25 @@
 """
 import copy
 import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from agent_large.airoute import (
     MUSE_TARGET, AdapterRegistry, DefinitiveUnavailable, ExecutorResult,
-    RateLimited, StageWorkflow, UnknownResultError,
+    RateLimited, UnknownResultError,
 )
+from tests.consent_helper import StageWorkflow as _StageWorkflow
+from agent_large.airoute.journal import OperationJournal
+
+
+def StageWorkflow(*args, **kwargs):  # noqa: N802
+    """単段の隔離試験用: 工程順の強制を明示的に外す (P0-05)。
+
+    本番の既定は strict_order=True。ここでは1工程だけを単独で試すため、
+    試験側が明示的に外している (工程順そのものの試験は別ファイルで strict)。"""
+    kwargs.setdefault("strict_order", False)
+    return _StageWorkflow(*args, **kwargs)
 
 READY = {"a": "ready", "b": "ready"}
 
@@ -86,10 +99,13 @@ SEND_APPROVED = {"one", "two", "three"}
 
 
 def workflow(profile, fake, runtime=None, audit=None):
+    # P0-04: 外部実行には永続ジャーナルが必須
+    td = tempfile.mkdtemp(prefix="wf-test-")
+    journal = OperationJournal(Path(td) / "journal.json")
     return StageWorkflow(profile, executors=fake.mapping("a", "b"),
                          runtime=READY if runtime is None else runtime,
                          host=None, audit=audit if audit is not None else [],
-                         send_approved=SEND_APPROVED)
+                         send_approved=SEND_APPROVED, journal=journal)
 
 
 class PipelineTest(unittest.TestCase):
@@ -331,6 +347,11 @@ class UnknownResultTest(unittest.TestCase):
 
 
 class DistinctReviewerTest(unittest.TestCase):
+    def _journal(self):
+        # P0-04: 外部実行には永続ジャーナルが必須 (安全側の期待値更新)
+        return OperationJournal(Path(tempfile.mkdtemp(prefix="wf-test-"))
+                                / "journal.json")
+
     def _profile_with_alias(self, require_distinct):
         profile = design_profile()
         profile["require_distinct_reviewer"] = require_distinct
@@ -347,7 +368,8 @@ class DistinctReviewerTest(unittest.TestCase):
         wf = StageWorkflow(self._profile_with_alias(False),
                            executors=fake.mapping("a", "b", "b_alias"),
                            runtime={**READY, "b_alias": "ready"},
-                           host=None, audit=[], send_approved=SEND_APPROVED)
+                           host=None, audit=[], send_approved=SEND_APPROVED,
+                           journal=self._journal())
         wf.run_stage("implementation", "設計案", job_id="job-1")
         result = wf.run_stage("review", "差分", job_id="job-1",
                               diff_id="diff-1")
@@ -359,7 +381,8 @@ class DistinctReviewerTest(unittest.TestCase):
         wf = StageWorkflow(self._profile_with_alias(True),
                            executors=fake.mapping("a", "b", "b_alias"),
                            runtime={**READY, "b_alias": "ready"},
-                           host=None, audit=[], send_approved=SEND_APPROVED)
+                           host=None, audit=[], send_approved=SEND_APPROVED,
+                           journal=self._journal())
         wf.run_stage("implementation", "設計案", job_id="job-1")
         result = wf.run_stage("review", "差分", job_id="job-1",
                               diff_id="diff-1")
@@ -451,13 +474,17 @@ class AdapterRegistryTest(unittest.TestCase):
 
         def verify_fn(connection_id, profile):
             calls.append(("verify", connection_id))
-            return {"status": "ready"}
+            # 安全側更新 (P0-03): 接続単位の ready は配布されないため候補別に返す
+            return {"status": "ready", "candidates": {"a": "ready"}}
 
         def executor(spec, prompt):
             calls.append(("execute", spec["candidate_id"]))
             return ExecutorResult(status="ok", answer="ok", sent=True)
 
-        registry.register("demo_one", executor,
+        # 外部実行器はゲートなしでは呼べない (Astra P0-02)。ローカル宣言した
+        # 模擬実行器だけがゲート未指定で動く。
+        from agent_large.airoute.execgate import mark_local
+        registry.register("demo_one", mark_local(executor),
                           supported_efforts=("high", "medium"),
                           install_plan={"steps": ["install demo_one"]},
                           verify_fn=verify_fn)

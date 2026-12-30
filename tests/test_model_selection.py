@@ -271,10 +271,10 @@ class PlanConversionTest(unittest.TestCase):
         self.assertEqual(policy_dict["judge_chain_order"], [])
         self.assertEqual(policy_dict["models"]["a_high"],
                          {"cli": "demo_one", "model": "model-a",
-                          "effort": "high"})
+                          "effort": "high", "quota_group": "one"})
         self.assertEqual(policy_dict["models"]["b_medium"],
                          {"cli": "demo_two", "model": "model-b",
-                          "effort": "medium"})
+                          "effort": "medium", "quota_group": "two"})
         self.assertEqual(policy_dict["task_routes"]["design"],
                          {"chain": ["a_high"]})
         self.assertEqual(policy_dict["task_routes"]["implementation"],
@@ -293,6 +293,11 @@ class PlanConversionTest(unittest.TestCase):
         self.assertFalse(plan["roles"]["design"]["effort_specified"])
         self.assertTrue(plan["roles"]["implementation"]["effort_specified"])
         self.assertIn("a_none", plan["policy_dict"]["models"])
+        # 思考量未指定は medium に変換しない (Astra P0-04)
+        self.assertIsNone(plan["policy_dict"]["models"]["a_none"]["effort"])
+        self.assertIsNone(plan["roles"]["design"]["effort"])
+        policy = policy_from_dict(plan["policy_dict"])
+        self.assertIsNone(policy.models["a_none"].effort)
 
     def test_07_one_model_per_role_efforts_share_connection(self):
         profile = design_profile()
@@ -517,6 +522,7 @@ class ScopeConflictExportTest(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIsNone(ProfileStore(other, "default").load())
 
+            # 既存プロファイルがある場合の取込は expected_revision が必須 (受入14)
             code, out = run_cli(other, "import", {"profile": exported})
             self.assertEqual(code, 0)
             imported = ProfileStore(other, "default").load()

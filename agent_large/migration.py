@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -197,7 +198,17 @@ def _is_current(conn) -> bool:
         " AND v.verdict='verified') AND NOT EXISTS ("
         " SELECT 1 FROM legacy_task_flags f WHERE f.task_id = t.task_id)"
     ).fetchone()[0]
-    return unverified_done == 0
+    if unverified_done != 0:
+        return False
+    # P0-07: 旧操作全件が legacy_version_map に対応表として残っているか検査する。
+    unmapped_effects = conn.execute(
+        "SELECT COUNT(*) FROM effects e WHERE e.input_version != '' "
+        "AND NOT EXISTS ("
+        " SELECT 1 FROM legacy_version_map m "
+        " WHERE m.legacy_hash = e.input_version "
+        " OR m.input_version = e.input_version)"
+    ).fetchone()[0]
+    return unmapped_effects == 0
 
 
 def _backup(db_path: Path, backup_dir: Path) -> Path:
@@ -306,7 +317,7 @@ def migrate_ledger(db_path: str | Path, backup_dir: str | Path | None = None,
                 "evidence_records v WHERE v.task_id=t.task_id AND "
                 "v.verdict='verified')", (now,))
             report["legacy_unverified_done"] = cur.rowcount
-            # 旧版→新版の対応表（元入力が分かる場合だけ）。
+            # 旧版→新版の対応表（元入力が分かる場合だけ mapped）。
             for payload in legacy_payloads or ():
                 try:
                     old = legacy_input_version(payload)
@@ -335,6 +346,20 @@ def migrate_ledger(db_path: str | Path, backup_dir: str | Path | None = None,
                     "reason='',updated_at=excluded.updated_at",
                     (old, new, now))
                 report["legacy_mapped"] += 1
+            # 旧 effects 全件について、対応表に未登録のものを unmapped として
+            # 永続化する (元入力なしの旧操作を新規扱いしない。P0-07)。
+            for row in before["_effects_rows"]:
+                lv = row["input_version"]
+                if not lv:
+                    continue
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO legacy_version_map("
+                    "legacy_hash,input_version,status,reason,updated_at) "
+                    "VALUES(?,'','unmapped','元入力なし・照合待ち',?)",
+                    (lv, now))
+                if cur.rowcount == 1:
+                    report["legacy_held"].append(
+                        {"legacy_hash": lv, "reason": "元入力なし・照合待ち"})
             conn.execute(
                 "INSERT INTO schema_meta(key,value) VALUES('schema_version',?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -383,6 +408,84 @@ def unresolved_effects(db_path: str | Path) -> list[dict]:
         conn.close()
 
 
+def _registry_binding(registry: Path, ledger_id: str):
+    """登録簿から ledger_id の結び付け先を読む。(読めたか, パス or None)。"""
+    try:
+        data = json.loads(registry.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, None
+    if not isinstance(data, dict):
+        return False, None
+    bound = data.get(ledger_id)
+    return True, (str(bound) if bound else None)
+
+
+def _require_registered_current(current_db: Path) -> None:
+    """``current_db`` が、同じ ledger_id の登録簿上の現行台帳であること。
+
+    古いバックアップを現行として指定すると、復元物の固定値が古い台帳に
+    固定され、その古い台帳との照合で解除できてしまう (Astra第6回前監査 P1-2)。
+    登録簿は台帳と同じディレクトリと、台帳の ``evidence_root`` の2か所を見る
+    (既定のバックアップ置き場 ``backups/`` 配下には登録簿が無いため、同じ
+    ディレクトリだけでは素通しになる。Opus第6回事前監査 OPUS6-C3)。
+
+    - どれかの登録簿が同じ ledger_id を別の実在するパスに結び付けていれば拒否。
+    - ledger_id があるのに、どの登録簿もこのパスを現行と確認できなければ
+      (登録簿が無い・読めない・結び付けが無い) 安全側に拒否する。
+    - ledger_id を持たない旧台帳 (ledger_settings なし・ID なし) は対象外。"""
+    conn = _ro_connect(current_db)
+    try:
+        if "ledger_settings" not in _tables(conn):
+            return
+        row = conn.execute(
+            "SELECT value FROM ledger_settings WHERE key='ledger_id'"
+        ).fetchone()
+        root_row = conn.execute(
+            "SELECT value FROM ledger_settings WHERE key='evidence_root'"
+        ).fetchone()
+        retired_row = conn.execute(
+            "SELECT value FROM ledger_settings WHERE key='restore_retired'"
+        ).fetchone()
+    finally:
+        conn.close()
+    if retired_row is not None and str(retired_row[0]) == "1":
+        # 復元先との照合で退役済みの台帳は現行ではない (OPUS6-C2)
+        raise MigrationError("current_db は復元先との照合で退役済みの台帳である")
+    ledger_id = str(row[0]) if row and row[0] else ""
+    if not ledger_id:
+        return
+    me = current_db.resolve()
+    registries = [me.parent / ".chronos-ledger-registry.json"]
+    if root_row and root_row[0]:
+        try:
+            root_reg = Path(str(root_row[0])).resolve() / \
+                ".chronos-ledger-registry.json"
+        except OSError:
+            root_reg = None
+        if root_reg is not None and root_reg not in registries:
+            registries.append(root_reg)
+    confirmed = False
+    for registry in registries:
+        readable, bound = _registry_binding(registry, ledger_id)
+        if not readable or not bound:
+            continue
+        try:
+            same = Path(bound).resolve() == me
+        except OSError:
+            same = False
+        if same:
+            confirmed = True
+        elif os.path.exists(bound):
+            raise MigrationError(
+                "current_db は登録簿上の現行台帳ではない "
+                f"(同じ ledger_id の現行: {bound})")
+        # 結び付け先が実在しない場合は移動 (rename) とみなし判断材料にしない
+    if not confirmed:
+        raise MigrationError(
+            "current_db が現行台帳であることを登録簿で確認できない "
+            "(登録簿が無い・読めない・この台帳の結び付けが無い)")
+
+
 def restore_to_separate_path(backup_path: str | Path, dest_path: str | Path,
                              current_db: str | Path | None = None) -> dict:
     """バックアップを別パスへ復元して検証する。既存ファイルは上書きしない。
@@ -393,9 +496,20 @@ def restore_to_separate_path(backup_path: str | Path, dest_path: str | Path,
     backup, dest = Path(backup_path), Path(dest_path)
     if not backup.is_file():
         raise MigrationError(f"バックアップがありません: {backup}")
-    if dest.exists():
+    if os.path.lexists(dest):
+        # 壊れたシンボリックリンクも既存扱い (リンク先へ書き込んで上書き禁止を
+        # 迂回させない。Astra第6回前監査 P1-2)。
         raise MigrationError(f"復元先が既に存在します（上書きしません）: {dest}")
+    if current_db and Path(current_db).is_file():
+        _require_registered_current(Path(current_db))
     dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        # 復元先は新規作成だけ (リンクを辿らない)。作成の競合も上書きしない。
+        fd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        os.close(fd)
+    except FileExistsError:
+        raise MigrationError(f"復元先が既に存在します（上書きしません）: {dest}")
     src = sqlite3.connect(f"{backup.resolve().as_uri()}?mode=ro", uri=True)
     try:
         dst = sqlite3.connect(str(dest))
@@ -413,6 +527,63 @@ def restore_to_separate_path(backup_path: str | Path, dest_path: str | Path,
         conn.close()
     if integrity != "ok":
         raise MigrationError(f"復元後の integrity_check が不良です: {integrity}")
+    # P0-07: 復元先には、パスや証拠ルートの一致にかかわらず未照合状態を
+    # 永続登録する。元台帳の ledger_id が分かれば紐付ける。
+    origin_ledger_id = ""
+    anchor_head = None
+    if current_db and Path(current_db).is_file():
+        oc = _ro_connect(Path(current_db))
+        try:
+            if "ledger_settings" in _tables(oc):
+                row = oc.execute(
+                    "SELECT value FROM ledger_settings WHERE key='ledger_id'"
+                ).fetchone()
+                if row:
+                    origin_ledger_id = str(row[0] or "")
+            # 現行の元台帳の識別と先頭 (イベント鎖の末尾) を、復元物と独立した
+            # 元側の固定簿にも残す (古いバックアップによる解除を防ぐ。C-5)。
+            if "events" in _tables(oc):
+                head = oc.execute(
+                    "SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1"
+                ).fetchone()
+                anchor_head = (int(head[0]), str(head[1])) if head else (0, "")
+        finally:
+            oc.close()
+    wconn = sqlite3.connect(str(dest), timeout=30.0)
+    try:
+        wconn.execute(
+            "CREATE TABLE IF NOT EXISTS ledger_settings("
+            "key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        wconn.execute(
+            "INSERT INTO ledger_settings(key,value) "
+            "VALUES('restore_unreconciled','1') "
+            "ON CONFLICT(key) DO UPDATE SET value='1'")
+        if origin_ledger_id:
+            wconn.execute(
+                "INSERT INTO ledger_settings(key,value) "
+                "VALUES('restore_origin_id',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (origin_ledger_id,))
+        if origin_ledger_id and anchor_head and anchor_head[1]:
+            import uuid as _uuid
+            restore_id = _uuid.uuid4().hex
+            from agent_large.kernel.ledger import write_restore_anchor
+            for key, value in (("restore_id", restore_id),
+                               ("restore_anchor_origin_id", origin_ledger_id),
+                               ("restore_anchor_head_seq", str(anchor_head[0])),
+                               ("restore_anchor_head_hash", anchor_head[1])):
+                wconn.execute(
+                    "INSERT INTO ledger_settings(key,value) VALUES(?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, value))
+            write_restore_anchor(
+                current_db, restore_id,
+                {"origin_id": origin_ledger_id, "head_seq": anchor_head[0],
+                 "head_hash": anchor_head[1],
+                 "restored_to": str(dest.resolve())})
+        wconn.commit()
+    finally:
+        wconn.close()
     return {
         "backup": str(backup),
         "restored_to": str(dest),

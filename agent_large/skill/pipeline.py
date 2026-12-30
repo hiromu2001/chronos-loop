@@ -11,7 +11,8 @@ import ast, hashlib, json, re, secrets, subprocess, sys
 from dataclasses import asdict
 
 from . import (SkillCandidate, CandidateLedger, audit_source, FetchPlan,
-               SandboxTester, SkillRegistry, generate_search_queries)
+               SandboxTester, SkillRegistry, generate_search_queries,
+               probe_isolation)
 from ..contracts.types import GATE_ALLOW, GATE_HOLD, GATE_DENY, sha256_hex
 
 MAX_BUNDLE_FILES = 40
@@ -42,18 +43,37 @@ def classify_license_text(text: str) -> str:
     return ""
 
 
+class NetworkConsentRequired(PermissionError):
+    """GitHub への通信には本人の明示同意 (argv の --allow-network) が要る。"""
+
+
 class GitHubFetcher:
-    """gh CLI経由の読み取り専用取得。取得段: SHA固定・許可ホスト検証付き。"""
+    """gh CLI経由の読み取り専用取得。取得段: SHA固定・許可ホスト検証付き。
+
+    P0-09: 通信は network_consent=True を明示したときだけ行う。既定は通信なし。
+    同意は呼び出し側の argv など信頼できる経路でだけ渡す。"""
+    def __init__(self, network_consent: bool = False):
+        self.network_consent = network_consent is True
+
+    def _require_consent(self):
+        if not self.network_consent:
+            raise NetworkConsentRequired(
+                "GitHub への通信には明示同意が必要です (--allow-network)。"
+                "通信はしていません")
+
     def _gh(self, args, raw=False):
+        self._require_consent()
         cmd = ["gh", "api"]
         if raw:
             cmd += ["-H", "Accept: application/vnd.github.raw+json"]
         p = subprocess.run(cmd + args, capture_output=True, timeout=90)
         if p.returncode != 0:
-            raise RuntimeError(f"gh api失敗 {args[0]}: {p.stderr.decode()[:200]}")
+            # 生の stderr は保存しない (トークン・URL等が混ざりうる)。終了コードだけ残す
+            raise RuntimeError(f"gh api失敗 rc={p.returncode}")
         return p.stdout
 
     def search(self, queries, limit=5):
+        self._require_consent()
         out = []
         for q in queries:
             p = subprocess.run(
@@ -61,7 +81,7 @@ class GitHubFetcher:
                  "fullName,stargazersCount,updatedAt,license,description"],
                 capture_output=True, text=True, timeout=90)
             if p.returncode != 0:
-                out.append({"query": q, "error": p.stderr.strip()[:200]})
+                out.append({"query": q, "error": f"gh search失敗 rc={p.returncode}"})
                 continue
             for r in json.loads(p.stdout):
                 out.append({"query": q, "repo": r["fullName"],
@@ -195,8 +215,18 @@ def audit_bundle(files, license_spdx, external_imports, missing):
     return audits, decision, non_stdlib
 
 
-def run_candidate(fetcher, spec, tester=None):
-    """1候補を探索後段まで実行しmanifest dictを返す。本番導入はしない。"""
+def run_candidate(fetcher, spec, tester=None, isolation_probe=None):
+    """1候補を探索後段まで実行しmanifest dictを返す。本番導入はしない。
+
+    P0-09: 取得・審査の前に実隔離を実測し、成立しなければ外部スキルは
+    取得もせず停止する (通信・実行・承認カードのいずれも行わない)。"""
+    probe = (isolation_probe or probe_isolation)()
+    if not probe.get("available"):
+        return ({"name": spec["name"], "repo": spec["repo"],
+                 "status": "isolation-unavailable",
+                 "decision": "HOLD_FOR_USER_GATE",
+                 "reason": probe.get("reason", "実隔離が成立しません"),
+                 "fetched": False}, None)
     tester = tester or SandboxTester(timeout=20)
     repo, entry, harness = spec["repo"], spec["entry"], spec.get("harness", "")
     meta = fetcher.repo_meta(repo)
@@ -231,11 +261,19 @@ def run_candidate(fetcher, spec, tester=None):
         result["status"] = cand.status
         return result, cand
     harness_audit = audit_source(harness, license_spdx, ("fs:tmp",))
-    sandbox = tester.run_files(files, harness, audits, harness_audit)
-    result["sandbox"] = {"passed": sandbox.passed, "stdout": sandbox.stdout,
-                         "stderr": sandbox.stderr[:500],
+    from . import bundle_digest
+    expected_bundle = bundle_digest(files)
+    sandbox = tester.run_files(files, harness, audits, harness_audit,
+                               candidate_sha=cand.sha)
+    # 外部コードの出力本文は保存しない (件数とハッシュのみ)
+    result["sandbox"] = {"passed": sandbox.passed,
+                         "stdout_len": len(sandbox.stdout),
+                         "stdout_sha256": sha256_hex(sandbox.stdout.encode()),
+                         "stderr_len": len(sandbox.stderr),
                          "isolation": sandbox.isolation,
                          "duration_sec": sandbox.duration_sec,
+                         "bundle_sha256": sandbox.bundle_sha256,
+                         "candidate_sha": sandbox.candidate_sha,
                          "side_effects": list(sandbox.side_effects)}
     if not sandbox.passed:
         cand.status = "sandboxed-failed"
@@ -245,21 +283,40 @@ def run_candidate(fetcher, spec, tester=None):
     # 隔離レジストリで有効化→異常ロールバック→再有効化まで試験する。
     # トークンはこのプロセス内だけの使い捨てで、保存・送信しない。
     token = secrets.token_hex(16)
-    registry = SkillRegistry(hashlib.sha256(token.encode()).hexdigest())
-    # approval_cardは単一AuditReportを受けるため、bundle代表として
-    # harness_audit (ALLOW・risk0) を渡し、bundle詳細はmanifestに残す。
-    card = registry.approval_card(cand, harness_audit, sandbox)
-    registry.activate(cand.name, token)
-    active_ok = registry.active(cand.name) is cand and cand.status == "active"
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    registry = SkillRegistry()
+    # 承認カードには、実際に取得した全ソースファイルの監査結果・SHAと
+    # ファイル実体を固定する。試験用ハーネスの監査結果だけを代表にしない (P0-09)。
+    card = registry.approval_card(cand, harness_audit, sandbox,
+                                  expected_bundle_sha256=expected_bundle,
+                                  file_audits=audits,
+                                  bundle_files=files,
+                                  card_approval_token_hash=token_hash,
+                                  card_approver="isolated-test")
+    registry.activate(cand.name, token, expected_sha=cand.sha,
+                      expected_bundle_sha256=expected_bundle,
+                      card_id=card["card_id"], bundle_files=files)
+    act1 = registry.active(cand.name)
+    active_ok = act1 is not None and act1.sha == cand.sha and act1.status == "active"
     rollback = registry.on_anomaly(cand.name, "isolated-activation-test")
     disabled_ok = registry.active(cand.name) is None
-    registry.approval_card(cand, harness_audit, sandbox)
-    registry.activate(cand.name, token)
+    token2 = secrets.token_hex(16)
+    token2_hash = hashlib.sha256(token2.encode()).hexdigest()
+    card2 = registry.approval_card(cand, harness_audit, sandbox,
+                                   expected_bundle_sha256=expected_bundle,
+                                   file_audits=audits,
+                                   bundle_files=files,
+                                   card_approval_token_hash=token2_hash,
+                                   card_approver="isolated-test")
+    registry.activate(cand.name, token2, expected_sha=cand.sha,
+                      expected_bundle_sha256=expected_bundle,
+                      card_id=card2["card_id"], bundle_files=files)
+    act2 = registry.active(cand.name)
     result["isolated_activation"] = {
         "card": card, "activated": active_ok,
         "rollback_test": rollback, "disabled_after_rollback": disabled_ok,
         "reactivated_in_isolated_registry":
-            registry.active(cand.name) is cand,
+            act2 is not None and act2.sha == cand.sha and act2.status == "active",
         "scope": "in-memory isolated registry only (not production)",
     }
     cand.status = "approved-pending"  # 本番はユーザー承認待ちに戻す

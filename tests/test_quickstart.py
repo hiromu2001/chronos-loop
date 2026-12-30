@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from agent_large.safety import exthold
 from agent_large.ui.live import parse_work_queue
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,7 +43,8 @@ class TestExampleInputs(unittest.TestCase):
 class TestQuickstartRuns(unittest.TestCase):
     def test_main_returns_zero_and_writes_outputs(self):
         quickstart = load_quickstart()
-        with tempfile.TemporaryDirectory() as out:
+        # 公開入口と同じ保留状態 (外部実行の保留を解かない) で動かす
+        with tempfile.TemporaryDirectory() as out, exthold.enforced_for_tests():
             rc = quickstart.main(["--out", out, "--quiet"])
             self.assertEqual(rc, 0)
             for name in ("dashboard.html", "dashboard.json", "digest-morning.md",

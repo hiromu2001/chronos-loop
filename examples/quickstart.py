@@ -64,25 +64,31 @@ def step_gate(log) -> bool:
 
 
 def step_runner(work: Path, log) -> bool:
+    """二相ランナー。公開版は外部実行をコード上で保留する (実行0回)。
+
+    承認トークンを付けた外部操作 (公開) でも、関数は一度も呼ばれず台帳も書かない。
+    外部効果を持たない登録済み組み込み処理 (local_only) だけが実行できる。"""
     ledger = Ledger(str(work / "ledger.db"))
     runner = TwoPhaseRunner(ledger)
     store = ApprovalTokenStore(work / "tokens")
     calls: list[str] = []
 
-    def effect():
-        calls.append("run")
-        return {"done": True}
+    ext_effect = lambda: calls.append("external")  # 外部操作の模擬 (呼ばれない)
 
     action = {"action": "publish", "destination": "public", "payload": {"repo": "demo"}}
-    held = runner.run("demo-task", {"v": 1}, effect, gate_action=action, approval_store=store)
-    calls_when_held = len(calls)
+    op = ("public", "demo-task", "publish", "demo-publish-001")  # 業務上の操作ID
     token = store.issue_for_action(action, "公開")
-    done = runner.run("demo-task", {"v": 1}, effect, gate_action=action,
-                      approval_store=store, approval_token=token)
+    held = runner.run("demo-task", {"v": 1}, ext_effect, gate_action=action,
+                      approval_store=store, approval_token=token,
+                      operation_key=op)
+    from agent_large.kernel.builtins import register_local_recorder
+    effect = register_local_recorder(runner, calls)
+    local = runner.run("demo-local", {"v": 1}, effect, local_only=True)
     log("[3/4] 二相ランナー")
-    log(f"      承認なし -> {held['status']} (実行回数 {calls_when_held})")
-    log(f"      束縛トークンあり -> {done['status']} (実行回数 {len(calls)})")
-    return held["status"] == "gate_hold" and done["status"] == "confirmed" and calls == ["run"]
+    log(f"      外部操作 (承認トークンあり) -> {held['status']} (実行回数 0)")
+    log(f"      ローカル組み込み処理 -> {local['status']} (実行回数 {len(calls)})")
+    return held["status"] == "external_execution_held" \
+        and local["status"] == "confirmed" and calls == ["run"]
 
 
 def step_ui_metrics(out: Path, log) -> bool:

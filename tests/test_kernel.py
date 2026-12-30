@@ -2,6 +2,7 @@
 
 実行: cd ~/agent-workspace && python3 -I -m unittest discover -s tests -t . -p 'test_kernel.py' -v
 """
+from agent_large.kernel.runner import NotApplied
 import hashlib
 import os
 import sqlite3
@@ -42,6 +43,28 @@ class KernelCase(unittest.TestCase):
             fh.write(body)
         return [{"path": path, "sha256": hashlib.sha256(body).hexdigest(),
                  "size": len(body), "kind": "file", "verified": True}]
+
+    def finish(self, task_id, body=b"abc"):
+        """実行前に証拠仕様を固定してから done にする (P0-06)。"""
+        attempt = 1 + len(self.ledger.list_evidence_records(task_id))
+        name = "out-" + task_id.replace(":", "_") + ".txt"
+        path = os.path.join(self.tmp.name, name)
+        with open(path, "wb") as fh:
+            fh.write(body)
+        # 安全側更新 (PRE-C02): pin だけでなく pin 対応の confirmed な
+        # 実行記録が完了に必須。実行開始と同時に pin して実際に実行する。
+        iv = f"iv{attempt}"
+        TwoPhaseRunner(self.ledger, clock=lambda: self.now[0]).run(
+            task_id, iv, lambda: {"ok": True}, spec_hash="sh",
+            pin={"run_id": "r-" + task_id, "input_version": iv,
+                 "spec_hash": "sh",
+                 "required": [{"path": path, "kind": "file"}]})
+        return self.ledger.transition(task_id, "done", evidence=[
+            {"path": path, "sha256": hashlib.sha256(body).hexdigest(),
+             "size": len(body), "kind": "file", "verified": True,
+             "task_id": task_id, "run_id": "r-" + task_id,
+             "attempt_no": attempt, "input_version": iv,
+             "spec_hash": "sh"}])
 
     def snapshot(self):
         return (self.ledger.list_tasks(),
@@ -102,7 +125,9 @@ class TestLedger(KernelCase):
         with self.assertRaises(EvidenceRequired):
             self.ledger.transition("t1", "done", evidence=[
                 {"path": "x", "sha256": "short", "verified": True}])
-        done = self.ledger.transition("t1", "done", evidence=self.good_evidence())
+        with self.assertRaises(EvidenceRequired):  # 実行前の固定なしでは完了不可
+            self.ledger.transition("t1", "done", evidence=self.good_evidence())
+        done = self.finish("t1")
         self.assertEqual(done["state"], "done")
         with self.assertRaises(InvalidTransition):
             self.ledger.transition("t1", "ready")  # done は終端
@@ -306,7 +331,7 @@ class TestDag(KernelCase):
         self.assertEqual(blocked_by(tasks)["g1:build"], ["g1:design"])
         # design 完了 -> build が昇格する
         self.ledger.transition("g1:design", "running")
-        self.ledger.transition("g1:design", "done", evidence=self.good_evidence())
+        self.finish("g1:design")
         self.assertEqual(refresh_ready(self.ledger), ["g1:build"])
         self.assertIn("g1:build", compute_ready(self.ledger.list_tasks()))
 
@@ -318,7 +343,7 @@ class TestDag(KernelCase):
         # 全工程完了 -> follow_up 候補が出る
         for tid in ("g1:design", "g1:build", "g1:test"):
             self.ledger.transition(tid, "running")
-            self.ledger.transition(tid, "done", evidence=self.good_evidence())
+            self.finish(tid)
             refresh_ready(self.ledger)
         candidates = next_goal_candidates(self.ledger.list_tasks(), [GOAL])
         follow = [c for c in candidates if c["kind"] == "follow_up"]
@@ -463,12 +488,35 @@ class TestRunner(KernelCase):
         def fail_unknown():
             raise RuntimeError("boom")
 
-        self.runner.run("t1", "v1", fail_unknown)
-        reconciled = self.runner.reconcile("t1", "v1", lambda: False)
+        # P0-01: 資源に束縛したリースつきの実行だけが未適用へ確定できる。
+        old = self.ledger.acquire_lease("res1", "old", 10)
+        self.runner.run("t1", "v1", fail_unknown, lease=old)
+        self.now[0] += 100  # 元の保持者のリース失効
+        new = self.ledger.acquire_lease("res1", "new", 60)
+        # bare False は未適用の確定にならない。束縛済みの証明つきだけ failed。
+        bare = self.runner.reconcile("t1", "v1", lambda: False, lease=new)
+        self.assertEqual(bare["status"], "unknown")
+        self.assertFalse(bare["reconciled"])
+        eff = self.runner.get_effect("t1", "v1")
+        unbound = self.runner.reconcile(
+            "t1", "v1", lambda: NotApplied("original_terminated", "r1"),
+            lease=new)
+        self.assertFalse(unbound["reconciled"])  # 束縛なしの自己申告は通らない
+        # 安全側更新 (P0-01 第4回): 外部操作は元処理の終了確認に加え、
+        # 外部側で未適用であることの確認 (external_final_response) が必須。
+        verified = TwoPhaseRunner(
+            self.ledger, clock=lambda: self.now[0],
+            proof_verifiers={"original_terminated": lambda p, row: True,
+                             "external_final_response": lambda p, row: True})
+        reconciled = verified.reconcile(
+            "t1", "v1",
+            lambda: NotApplied.for_effect("original_terminated", "r1", eff),
+            lease=new)
         self.assertEqual(reconciled["status"], "failed")
         calls = []
         retry = self.runner.run("t1", "v1",
-                                lambda: calls.append(1) or {"ok": True})
+                                lambda: calls.append(1) or {"ok": True},
+                                lease=new)
         self.assertEqual(retry["status"], "confirmed")
         self.assertEqual(calls, [1])
         self.assertEqual(retry["attempts"], 2)

@@ -42,12 +42,17 @@ def build_digest(
     lines: list[str] = []
     lines.append(f"件名: {title}" + (f"（{date_label}）" if date_label else ""))
 
+    # 停止理由は結論より前、本文の先頭に出す (成功表示より優先)
+    for reason in ov.get("stop_reasons") or []:
+        lines.append(f"⚠️停止理由: {reason}")
+
     # 結論（停止・読取異常を最上段にし、成功表示を優先しない）
     by_kind = ov.get("approval_counts_by_kind") or {}
     kind_parts = []
     for approval_kind, kind_label in (("gate", "要承認"),
                                       ("user_fact", "要回答"),
                                       ("reconcile", "照合待ち"),
+                                      ("recovery", "回復待ち"),
                                       ("other", "要判断")):
         if by_kind.get(approval_kind):
             kind_parts.append(f"{kind_label}{by_kind[approval_kind]}件")
@@ -111,11 +116,20 @@ def build_digest(
     if ov["approvals"]:
         lines.append("要判断（1か所集約）:")
         kind_label = {"gate": "要承認", "user_fact": "要回答",
-                      "reconcile": "照合待ち", "other": "要判断"}
+                      "reconcile": "照合待ち", "recovery": "回復待ち",
+                      "other": "要判断"}
         for a in ov["approvals"]:
             risk = f"／リスク: {a['risk']}" if a["risk"] else ""
             label = kind_label.get(a.get("kind", "other"), "要判断")
             lines.append(f"・[{label}]【{a['domain_label']}】{a['title']}{risk}")
+
+    # 分野アダプタの提案 (設定の閾値で決まる)
+    if ov.get("proposals"):
+        lines.append("提案:")
+        for pr in ov["proposals"]:
+            gate = "" if pr["gate"] in ("", "ALLOW") else f"（ゲート: {pr['gate']}）"
+            lines.append(f"・【{pr['domain_label']}】{pr['action']} — "
+                         f"{pr['rationale']}{gate}")
 
     # 次工程
     lines.append("⏭️ 次工程:")

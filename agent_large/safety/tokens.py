@@ -19,6 +19,13 @@ def payload_sha(payload) -> str:
     return sha256_hex(canonical(payload))
 
 
+# 実行要求に束縛するフィールド (P0-02)。action に含まれていれば承認の束縛に入る。
+# ExecGate は実行要求から全フィールドを必ず埋めさせ、承認時と消費時で同じ値を要求する。
+REQUEST_BOUND_FIELDS = ("user_id", "stage", "operation_id", "connection", "model",
+                        "effort", "body_sha256", "data_class", "cost_condition",
+                        "spec_sha256")
+
+
 def action_binding(action, config: GateConfig | None = None) -> dict:
     """承認の束縛対象。操作名・宛先・データ分類・内容(自由文+ペイロード)をすべて含める。
     どれか1つでも変われば別の束縛になり、既発行トークンは通らない。"""
@@ -32,7 +39,8 @@ def action_binding(action, config: GateConfig | None = None) -> dict:
         if v not in (None, ""):
             dests.append([k, sorted(str(x).strip().lower() for x in
                                     (v if isinstance(v, (list, tuple, set)) else [v]))])
-    return {
+    bound = {f: action.get(f) for f in REQUEST_BOUND_FIELDS if f in action}
+    out = {
         "operation": normalize_operation(action.get("action", "")),
         "destinations": sorted(dests),
         "data_tags": sorted(normalize_tag(t, config) for t in (action.get("data_tags") or [])),
@@ -40,6 +48,9 @@ def action_binding(action, config: GateConfig | None = None) -> dict:
             "text": str(action.get("text", "")), "description": str(action.get("description", "")),
             "payload": action.get("payload", "")}),
     }
+    if bound:  # 実行要求の束縛を含める (本文・モデル・接続・本人・操作ID等)
+        out["request"] = bound
+    return out
 
 
 class ApprovalTokenStore:

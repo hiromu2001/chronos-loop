@@ -1,6 +1,7 @@
 """R14-R16・第6節CLI・第7節移行の受け入れテスト（ローカルのみ・外部送信なし）。"""
 import hashlib
 import json
+import time
 import os
 import shutil
 import sqlite3
@@ -268,14 +269,19 @@ class LocalCliTest(unittest.TestCase):
         # 成果物保存後・台帳確定前に落ちた状態: 照合だけで完了し再実行しない。
         from agent_large.kernel import Ledger, TwoPhaseRunner
         from agent_large.local_loop import (
-            _effect_input, _load_goals, _paths, _plans, _write_artifact)
+            _effect_input, _load_goals, _paths, _pin_spec, _plans,
+            _write_artifact)
         for mode, expected_executed in (("saved", 0), ("absent", 1)):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp) / "r"
                 init_root(root, example="research")
                 plan = _plans(root, _load_goals(root))[0]
-                ledger = Ledger(str(_paths(root)["ledger"]))
-                runner = TwoPhaseRunner(ledger)
+                # 100秒前に落ちた処理を再現する (P0-01: 元のリースは失効済み)
+                t0 = time.time() - 100
+                ledger = Ledger(str(_paths(root)["ledger"]), clock=lambda: t0)
+                runner = TwoPhaseRunner(ledger, clock=lambda: t0)
+                crashed_lease = ledger.acquire_lease(
+                    plan["task_id"], "crashed-worker", 10)
                 ledger.create_task(
                     plan["task_id"], "比較", "research", state="ready",
                     payload={"goal_id": plan["goal"]["goal_id"],
@@ -289,7 +295,16 @@ class LocalCliTest(unittest.TestCase):
                         _write_artifact(root, plan)
                     raise TimeoutError()
 
-                runner.run(plan["task_id"], _effect_input(plan), boom)
+                # 安全側更新 (PRE-C01): 実関数を登録してから local_only 実行
+                runner.register_local_builtin("run", boom)
+
+                # 実際の実行と同じく、実行開始と同時に完了条件を固定して落ちる
+                # (P0-06: 結果を見てから固定する経路は無い)。
+                # 安全側更新 (PRE-C02): 本番経路と同じく spec_hash も束縛する
+                runner.run(plan["task_id"], _effect_input(plan), boom,
+                           lease=crashed_lease, local_only=True,
+                           spec_hash=plan["spec_hash"],
+                           pin=_pin_spec(root, plan))
                 result, code = run_once(root)
                 self.assertEqual(code, 0)
                 self.assertEqual(result["executed"], expected_executed)

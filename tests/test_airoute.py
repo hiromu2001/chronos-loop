@@ -3,6 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from agent_large.airoute.adapters import NotSent
+from agent_large.airoute.execgate import mark_local
 from agent_large.airoute import (
     DialogueEngine, Participant, RateLimitError, RereviewBacklog, ResourcePool,
     Router, TranscriptStore, default_policy, default_policy_dict, load_policy,
@@ -23,7 +25,7 @@ def mock_executor(answers=None, limits=None, calls=None):
             raise RateLimitError("上限到達 (モック)", until=limits[spec.key])
         return answers.get(spec.key, f"{spec.key} の回答")
 
-    return run
+    return mark_local(run)  # ローカルの模擬実行器 (外部へ送らない)
 
 
 class ConfigTest(unittest.TestCase):
@@ -83,9 +85,13 @@ class RouterTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
-        self.store = TranscriptStore(root / "transcripts")
+        self.store = TranscriptStore(root / "transcripts", trusted_root=root)
         self.backlog = RereviewBacklog(root / "backlog.jsonl")
-        self.pool = ResourcePool(clock=lambda: NOW)
+        # 安全側の期待値更新 (P0-04): 未登録資源は既定で拒否するため、
+        # 試験で使うモデル枠を明示登録する。
+        self.pool = ResourcePool(
+            [{"name": k} for k in ("tier1", "tier2", "tier3", "a", "b")],
+            clock=lambda: NOW)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -143,15 +149,32 @@ class RouterTest(unittest.TestCase):
         self.assertIn("tier1", out.hold_reason)
         self.assertEqual(out.used_model, "")
 
-    def test_executor_error_falls_back(self):
+    def test_not_sent_error_falls_back(self):
+        # 未送信が確実な失敗 (NotSent) だけ次段へ代替してよい
         def flaky(spec, prompt):
             if spec.key == "tier1":
-                raise RuntimeError("boom (モック)")
+                raise NotSent("preflight_failed")
             return "代替回答"
-        out = self.router(flaky).run("x")
+        out = self.router(mark_local(flaky)).run("x")
         self.assertTrue(out.ok)
         self.assertEqual(out.used_model, "tier2")
         self.assertEqual(out.attempts[0].outcome, "error")
+
+    def test_generic_exception_is_unknown_and_never_falls_back(self):
+        # Astra P0-04: 汎用例外は送信後かもしれない。再送・代替しない。
+        for exc in (RuntimeError("secret-token-123"), ValueError("x")):
+            calls = []
+
+            def flaky(spec, prompt, exc=exc, calls=calls):
+                calls.append(spec.key)
+                raise exc
+            out = self.router(mark_local(flaky)).run("x")
+            self.assertEqual(out.status, "held")
+            self.assertIn("unknown_result", out.hold_reason)
+            self.assertEqual(calls, ["tier1"])  # 次段 (tier2) は呼ばない
+            # 例外の文字列は保存しない (型名だけ)
+            self.assertNotIn("secret-token-123", repr(out.attempts))
+            self.assertNotIn("secret-token-123", out.hold_reason)
 
     def test_transcript_verbatim_and_hash(self):
         prompt = "原文プロンプト\n改行と  空白を保持"
@@ -273,7 +296,7 @@ class DialogueTest(unittest.TestCase):
             return "修正: 前提を検証済みに変更\n修正: 停止条件を追加"
 
         with tempfile.TemporaryDirectory() as d:
-            engine = DialogueEngine(executor, log_dir=d, clock=lambda: NOW)
+            engine = DialogueEngine(mark_local(executor), log_dir=d, log_trusted_root=d, clock=lambda: NOW)
             result = engine.run("大規模設計", [
                 Participant("設計役", "tier2", "designer"),
                 Participant("批評役", "tier1", "critic"),
@@ -290,7 +313,7 @@ class DialogueTest(unittest.TestCase):
             self.assertIn("これまでの発言", prompts[-1])
 
     def test_dialogue_validation(self):
-        engine = DialogueEngine(lambda p, prompt: "x")
+        engine = DialogueEngine(mark_local(lambda p, prompt: "x"))
         with self.assertRaises(ValueError):
             engine.run("t", [Participant("一人", "a", "designer")])
         with self.assertRaises(ValueError):

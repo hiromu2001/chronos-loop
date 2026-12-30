@@ -101,28 +101,50 @@ def critical_path(specs: list[dict]) -> dict:
     return {"path": path, "total_cost": total}
 
 
-def register_dag(ledger: Ledger, specs: list[dict]) -> dict:
+def register_dag(ledger: Ledger, specs: list[dict], killswitch=None) -> dict:
     """DAGを台帳へ登録する。依存が全て done/なしなら ready、他は scheduled。
 
     既存タスクは冪等にスキップする（再登録で二重起票しない）。
+    killswitch 指定時は、停止中・状態不明の分野・スキルのタスクを ready に
+    せず scheduled で登録する (P0-08: 停止中に実行可能状態を作らない)。
     """
+    def _stopped(spec: dict) -> bool:
+        if killswitch is None:
+            return False
+        payload = spec.get("payload") or {}
+        skill = str(payload.get("skill") or "") if isinstance(payload, dict) else ""
+        try:
+            ok, _ = killswitch.check_automatic(str(spec.get("domain") or ""),
+                                               skill)
+        except Exception:
+            return True
+        return not ok
+
     created, skipped = [], []
     for spec in topological_sort(specs):
         if ledger.find_task(spec["task_id"]) is not None:
             skipped.append(spec["task_id"])
             continue
         deps_done = all(
-            (ledger.find_task(d) or {}).get("state") == "done"
+            (dep := ledger.find_task(d)) is not None
+            and dep.get("state") == "done"
+            and not dep.get("legacy_unverified")
             for d in spec["depends_on"])
-        state = "ready" if deps_done else "scheduled"
+        state = "ready" if deps_done and not _stopped(spec) else "scheduled"
         ledger.create_task(state=state, **spec)
         created.append(spec["task_id"])
     return {"created": created, "skipped": skipped}
 
 
+def _done_ids(tasks: list[dict]) -> set:
+    """依存解放に使う完了集合。旧版で完了し未再検証のものは解放しない。"""
+    return {t["task_id"] for t in tasks
+            if t["state"] == "done" and not t.get("legacy_unverified")}
+
+
 def compute_ready(tasks: list[dict]) -> list[str]:
     """state=ready かつ依存が全て done のタスクID（実行可能集合）。"""
-    done = {t["task_id"] for t in tasks if t["state"] == "done"}
+    done = _done_ids(tasks)
     return sorted(t["task_id"] for t in tasks
                   if t["state"] == "ready"
                   and all(d in done for d in t["depends_on"]))
@@ -130,23 +152,50 @@ def compute_ready(tasks: list[dict]) -> list[str]:
 
 def promotable(tasks: list[dict]) -> list[str]:
     """scheduled のうち依存が全て done で ready へ昇格できるもの。"""
-    done = {t["task_id"] for t in tasks if t["state"] == "done"}
+    done = _done_ids(tasks)
     return sorted(t["task_id"] for t in tasks
                   if t["state"] == "scheduled"
                   and all(d in done for d in t["depends_on"]))
 
 
-def refresh_ready(ledger: Ledger) -> list[str]:
-    """依存解放された scheduled を ready へ昇格させる。昇格IDを返す。"""
-    promoted = promotable(ledger.list_tasks())
-    for task_id in promoted:
+def refresh_ready(ledger: Ledger, killswitch=None) -> list[str]:
+    """依存解放された scheduled を ready へ昇格させる。昇格IDを返す。
+
+    killswitch 指定時は後続解放の直前に全体・全自動・分野・スキルの
+    停止を確認し、停止中・状態不明ならそのタスクを昇格しない (P0-08)。"""
+    def _allowed(task: dict) -> bool:
+        if killswitch is None:
+            return True
+        domain = str(task.get("domain") or "")
+        payload = task.get("payload") or {}
+        skill = str(payload.get("skill") or "") if isinstance(payload, dict) else ""
+        try:
+            ok, _ = killswitch.check_automatic(domain, skill)
+        except Exception:
+            return False
+        return bool(ok)
+
+    all_tasks = ledger.list_tasks()
+    by_id = {t["task_id"]: t for t in all_tasks}
+    if killswitch is not None:
+        try:
+            ok, _ = killswitch.check_automatic("")
+        except Exception:
+            return []
+        if not ok:
+            return []
+    promoted = []
+    for task_id in promotable(all_tasks):
+        if not _allowed(by_id.get(task_id) or {}):
+            continue
         ledger.transition(task_id, "ready", component="KRN-03")
+        promoted.append(task_id)
     return promoted
 
 
 def blocked_by(tasks: list[dict]) -> dict[str, list[str]]:
     """未完了依存を持つタスク -> 未完了依存リスト（待ち理由の明示）。"""
-    done = {t["task_id"] for t in tasks if t["state"] == "done"}
+    done = _done_ids(tasks)
     result = {}
     for t in tasks:
         if t["state"] in ("done", "failed"):
@@ -168,7 +217,8 @@ def next_goal_candidates(tasks: list[dict], goals: list[dict],
     スコアは 締切なし簡易式 expected*burden/cost（精密調停は KRN-04）。
     """
     by_id = {t["task_id"]: t for t in tasks}
-    done = {tid for tid, t in by_id.items() if t["state"] == "done"}
+    done = {tid for tid, t in by_id.items()
+            if t["state"] == "done" and not t.get("legacy_unverified")}
     candidates = []
 
     def score(expected, burden, cost):

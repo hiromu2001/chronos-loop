@@ -33,19 +33,68 @@ REASON_CODES = (
 )
 
 
+# 理由コードの許可リスト (P0-04)。実行器が返す任意文字列は attempts・ジャーナルへ
+# そのまま残さず、ここにない値は定型コードに変換する。
+ALLOWED_REASON_CODES = frozenset({
+    "unavailable", "not_sent", "limited", "rate_limited", "unknown_result",
+    "unspecified", "executor_missing", "disabled", "gate_required",
+    "billing_unknown", "billing_metered_not_allowed", "muse_only",
+    "send_not_approved", "binary_changed", "identity_unknown",
+    "vm_generation_changed", "needs_auth", "auth_expired", "needs_install",
+    "unsupported", "unverified", "verify_failed", "not_probed",
+    "journal_required", "journal_unavailable", "operation_already_completed",
+    "quota_exhausted", "quota_unknown", "auth_rejected", "stopped",
+    "unsupported_effort", "stop_state_unreadable", "approval_not_consumed",
+    "request_incomplete", "request_body_mismatch", "request_spec_mismatch",
+    "approval_binding_missing", "approval_binding_incomplete",
+    "gate_denied", "gate_hold", "unknown_result_unresolved",
+    "journal_state_invalid", "operation_id_required",
+    "input_digest_mismatch", "earlier_stage_pending",
+    "earlier_stage_unresolved", "earlier_stage_incomplete",
+    "request_superseded", "request_spec_incomplete", "connection_unbound",
+    "consent_unverifiable", "consent_not_verified",
+    # 公開版の保留・遅延結果・未登録理由 (Astra第5回)
+    "external_execution_held", "reason_unregistered",
+    "stale_parent_late_result", "stage_state_unreadable",
+    *REASON_CODES, *RUNTIME_STATUSES,
+})
+
+
+def safe_reason_code(code: Any, default: str = "unspecified") -> str:
+    """理由コードを許可リストに正規化する。未知の値・長い文字列は定型にする。
+
+    ``prefix:detail`` 形式は、prefix が許可リストにあっても後ろに任意文字列
+    (例外本文や機密値) を通さない (P0-04 / Opus 軽指摘)。``prefix`` だけを返す。
+    """
+    text = str(code or "").strip()
+    if not text:
+        return default
+    if text in ALLOWED_REASON_CODES:
+        return text
+    if ":" in text:
+        head = text.split(":", 1)[0]
+        if head in ALLOWED_REASON_CODES:
+            return head
+    return default
+
+
 @dataclass
 class ExecutorResult:
-    """実行器の結果。sent/unknown で代替可否を判定できるようにする。"""
+    """実行器の結果。sent/unknown で代替可否を判定できるようにする。
+
+    ``sent`` は「何も送っていない」と実行器が明示するとき False を渡す。
+    未指定 (None) や True は送信済みかもしれないとして扱い、代替しない。"""
 
     status: str = "ok"          # ok / held / failed / unavailable / unknown_result
     answer: str = ""
     reason_code: str = ""
-    sent: bool = False          # 外部へ送信した (かもしれない) か
+    sent: bool | None = None    # 外部へ送信した (かもしれない) か。None=不明
     unknown: bool = False       # 送信後の結果が不明か
 
     @property
     def ok(self) -> bool:
-        return self.status == "ok" and not self.unknown
+        return self.status == "ok" and not self.unknown \
+            and isinstance(self.answer, str)
 
 
 class DefinitiveUnavailable(Exception):
@@ -53,7 +102,14 @@ class DefinitiveUnavailable(Exception):
 
     def __init__(self, reason_code: str = "unavailable", *, sent: bool = False,
                  message: str | None = None):
-        self.reason_code = str(reason_code or "unavailable")
+        raw = str(reason_code or "").strip()
+        # 元の理由コードを保持する。許可リストにない値は ``reason_code`` を従来どおり
+        # "unavailable" (互換) にするが、``reason_registered=False`` で区別し、
+        # ExecGate が戻り値経由と同じく reason_unregistered として代替禁止に
+        # 分類する (Opus第6回事前監査 OPUS6-C5)。
+        self.original_reason_code = raw[:64]
+        self.reason_registered = (not raw) or safe_reason_code(raw, "") != ""
+        self.reason_code = safe_reason_code(reason_code, "unavailable")
         self.sent = bool(sent)
         self.unknown = False
         super().__init__(message or self.reason_code)
@@ -66,6 +122,22 @@ class RateLimited(DefinitiveUnavailable):
                  until: Any = None, message: str | None = None):
         self.until = until
         super().__init__(reason_code or "limited", sent=sent, message=message)
+        if not self.reason_registered:
+            # 上限到達というクラス自身の分類を使う (自由文は理由にしない)
+            self.reason_code, self.reason_registered = "limited", True
+
+
+class NotSent(DefinitiveUnavailable):
+    """実行器が「何も送っていない」と確定して返す失敗 (事前検査の失敗など)。
+
+    これ以外の例外は、送信後かもしれないとして結果不明に倒す (P0-04)。"""
+
+    def __init__(self, reason_code: str = "not_sent", *,
+                 message: str | None = None):
+        super().__init__(reason_code, sent=False, message=message)
+        if not self.reason_registered:
+            # 「何も送っていない」というクラス自身の確定を使う (自由文は理由にしない)
+            self.reason_code, self.reason_registered = "not_sent", True
 
 
 # 別名 (呼び出し側の好みに合わせる)
@@ -78,7 +150,7 @@ class UnknownResultError(Exception):
 
     def __init__(self, reason_code: str = "unknown_result", *, sent: bool = True,
                  message: str | None = None):
-        self.reason_code = str(reason_code or "unknown_result")
+        self.reason_code = safe_reason_code(reason_code, "unknown_result")
         self.sent = bool(sent)
         self.unknown = True
         super().__init__(message or self.reason_code)
@@ -162,6 +234,21 @@ def _requested_efforts(profile: Any, candidate_ids: list[str]) -> list[str]:
             elif isinstance(alt, str):
                 add(alt, None)
     return efforts
+
+
+def _hold_reason() -> str:
+    from ..safety import exthold
+    return exthold.HOLD_REASON
+
+
+def _held_callable(fn: Callable) -> bool:
+    """この関数は公開版の保留で呼べないか。信頼登録 (mark_local) 済みのローカル
+    処理だけ保留の対象外。宣言なし・外部は保留中に呼ばない。"""
+    from ..safety import exthold
+    if not exthold.external_held():
+        return False
+    from .execgate import capability_of
+    return capability_of(fn) is not False
 
 
 def _normalize_steps(install_plan: Any) -> list:
@@ -258,6 +345,19 @@ class AdapterRegistry:
             }
         install_plan = entry.install_plan
         if callable(install_plan):
+            if _held_callable(install_plan):
+                # 公開版は外部由来の関数を保留中は呼ばない (Astra第6回前監査
+                # P0-2)。計画の工場関数も外部コード (登録者定義) なので0回。
+                return {
+                    "status": "held", "reason_code": _hold_reason(),
+                    "supported": False, "connection_id": connection_id,
+                    "adapter": adapter_id, "billing": billing, "steps": [],
+                    "install_plan": None, "candidates": candidate_ids,
+                    "supported_efforts": None, "requested_efforts": requested,
+                    "unsupported_efforts": [], "plan_only": True,
+                    "next_actions": [
+                        "external_execution_is_held_in_this_release"],
+                }
             # 計画を返す工場関数としてだけ呼ぶ (探索・通信は計画側の責務外)。
             install_plan = _call_with_arity(install_plan, connection_id, profile)
         steps = _normalize_steps(install_plan)
@@ -302,11 +402,27 @@ class AdapterRegistry:
         entry = self.get(adapter_id) if adapter_id else None
 
         status, reason_code, extra = "unverified", "unverified", {}
-        if entry is not None and entry.status_probe is not None:
+        requested = _requested_efforts(profile, candidate_ids)
+        efforts_unsupported = (
+            entry is not None and entry.supported_efforts is not None
+            and any(e not in entry.supported_efforts for e in requested))
+        if entry is not None and (
+                (entry.status_probe is not None
+                 and _held_callable(entry.status_probe))
+                or (entry.status_probe is None and entry.verify_fn is not None
+                    and _held_callable(entry.verify_fn))):
+            # 公開版は外部接続の状態確認 (実バイナリ起動・通信を想定する
+            # status_probe / verify_fn) をコード上で保留する。CLI の verify と
+            # 公開API を対称にする (Astra第6回前監査 P0-2)。関数は0回。
+            status, reason_code = "unverified", _hold_reason()
+        elif entry is not None and entry.status_probe is not None:
             # 状態確認は記録済みの realpath でだけ起動する (PATH は引き直さない)。
             # 同一性照合と auth_check 許可の確認は呼び出し側 (入口) の責務。
             realpath = (discovery_entry or {}).get("realpath")
-            if not realpath:
+            if efforts_unsupported:
+                # status_probe 経路でも接続固有の思考量を検証する (P0-03)
+                status, reason_code = "unsupported", "unsupported_effort"
+            elif not realpath:
                 status, reason_code = "not_probed", "not_probed"
             else:
                 try:
@@ -323,9 +439,7 @@ class AdapterRegistry:
                 else:
                     status, reason_code, extra = _normalize_verify_result(raw)
         elif entry is not None and entry.verify_fn is not None:
-            requested = _requested_efforts(profile, candidate_ids)
-            if entry.supported_efforts is not None and any(
-                    e not in entry.supported_efforts for e in requested):
+            if efforts_unsupported:
                 status, reason_code = "unsupported", "unsupported_effort"
             else:
                 try:
@@ -342,17 +456,38 @@ class AdapterRegistry:
                 else:
                     status, reason_code, extra = _normalize_verify_result(raw)
 
-        runtime = {cand_id: status for cand_id in candidate_ids}
-        # verify_fn が候補別の状態を返した場合はそれを優先する。
+        # P0-03: 接続単位の ready を候補へ配布しない。各候補は既定 unverified で、
+        # 候補別に明示的な確認成功が返り、かつ接続確認も ready のときだけ ready。
+        runtime = {cand_id: (status if status != "ready" else "unverified")
+                   for cand_id in candidate_ids}
         per_candidate = extra.pop("candidates", None)
+        candidate_sessions: dict = {}
         if isinstance(per_candidate, dict):
             for cand_id, cand_status in per_candidate.items():
-                runtime[str(cand_id)] = _status_of(cand_status, status)
+                # 確認対象の接続に属する候補だけ。範囲外の応答は無視する (P0-03)
+                if str(cand_id) not in runtime:
+                    continue
+                resolved = _status_of(cand_status, "unverified")
+                if resolved == "ready" and status != "ready":
+                    resolved = "unverified"
+                runtime[str(cand_id)] = resolved
+                # 候補別の認証セッションを落とさない (Astra第5回 C-1)。状態の
+                # 文字列へ変換すると保存側がセッションを空にして、失効後も ready が
+                # 残り得る。候補別に保持して runtime へ詳細形式で渡す。
+                if isinstance(cand_status, dict) \
+                        and isinstance(cand_status.get("auth_session"), str) \
+                        and cand_status["auth_session"]:
+                    candidate_sessions[str(cand_id)] = \
+                        cand_status["auth_session"]
+        runtime_detail = {
+            cid: ({"status": st, "auth_session": candidate_sessions[cid]}
+                  if cid in candidate_sessions else st)
+            for cid, st in runtime.items()}
         result = {
             "connection_id": connection_id, "adapter": adapter_id,
             "status": status, "reason_code": reason_code,
             "verified": status == "ready",
-            "candidates": runtime, "runtime": dict(runtime),
+            "candidates": runtime, "runtime": runtime_detail,
             **extra,
         }
         if isinstance(runtime_store, dict):
@@ -362,32 +497,113 @@ class AdapterRegistry:
         return result
 
     # --- 実行 (注入 executor の結果分類のみ) ------------------------------
-    def execute(self, adapter_id: str, spec: dict, prompt: str) -> ExecutorResult:
+    def execute(self, adapter_id: str, spec: dict, prompt: str, *,
+                gate=None, request=None, gate_action=None,
+                approval_token: str = "", preflight=None,
+                profile=None, consent=None) -> ExecutorResult:
+        """アダプターの実行器を呼ぶ。共通ゲート (ExecGate) 経由が既定 (P0-02)。
+
+        ゲート未指定で呼べるのは、ローカル処理と宣言した実行器 (mark_local)
+        だけ。宣言なし・外部の実行器は、ゲート・承認がなければ実行0回で保留。"""
+        from .execgate import (ExecGate, ExecutionRequest, body_digest,
+                               capability_of)
         entry = self.get(adapter_id)
         if entry is None or entry.executor is None:
             return ExecutorResult(status="held", reason_code="executor_missing",
                                   sent=False)
-        try:
-            raw = entry.executor(spec, prompt)
-        except DefinitiveUnavailable as exc:
-            return ExecutorResult(status="unavailable", reason_code=exc.reason_code,
-                                  sent=exc.sent, unknown=exc.sent)
-        except UnknownResultError as exc:
+        local = capability_of(entry.executor) is False
+        from ..safety import exthold
+        if not local and exthold.external_held():
+            # 公開版は外部実行をコード上で保留する (Astra第5回 C-1)
+            return ExecutorResult(status="held",
+                                  reason_code=exthold.HOLD_REASON, sent=False)
+        if gate is None:
+            if not local:
+                return ExecutorResult(status="held",
+                                      reason_code="gate_required", sent=False)
+            gate = ExecGate()
+        if not local:
+            # 外部へ送る実行器は、要求の接続がこのアダプターのものだと
+            # 設定 (profile) か許可照合器 (consent) で確認できる場合だけ実行する。
+            # 接続ID・モデルの欠落で照合を省略させない (P0-02)。
+            spec_d0 = spec if isinstance(spec, dict) else {}
+            conn_id = str((request.connection if request is not None
+                           else spec_d0.get("connection")) or "")
+            model_id = str((request.model if request is not None
+                            else spec_d0.get("model")) or "")
+            if not conn_id or not model_id:
+                return ExecutorResult(status="held",
+                                      reason_code="request_spec_incomplete",
+                                      sent=False)
+            if profile is not None:
+                conn = _connections(profile).get(conn_id)
+                if conn is None or _connection_adapter(conn, conn_id) \
+                        != str(adapter_id):
+                    return ExecutorResult(status="held",
+                                          reason_code="request_spec_mismatch",
+                                          sent=False)
+            elif consent is None:
+                return ExecutorResult(status="held",
+                                      reason_code="connection_unbound",
+                                      sent=False)
+        if request is None:
+            spec_d = spec if isinstance(spec, dict) else {}
+            request = ExecutionRequest(
+                user_id=str(spec_d.get("user_id") or ""),
+                stage=str(spec_d.get("stage_id") or spec_d.get("role")
+                          or "adapter"),
+                operation_id=str(spec_d.get("operation_id")
+                                 or f"adapter:{adapter_id}:{body_digest(prompt)}"),
+                connection=str(spec_d.get("connection") or adapter_id),
+                model=str(spec_d.get("model") or adapter_id),
+                effort=spec_d.get("effort"), body_sha256=body_digest(prompt))
+        else:
+            import dataclasses as _dc
+            if _dc.is_dataclass(spec) and not isinstance(spec, type):
+                spec_d = _dc.asdict(spec)
+            else:
+                spec_d = spec if isinstance(spec, dict) else {}
+            for name in ("model", "connection", "effort", "user_id",
+                         "operation_id"):
+                if name in spec_d and spec_d[name] is not None \
+                        and spec_d[name] != getattr(request, name):
+                    # 外から渡された要求が実際の spec と食い違う (P0-02)
+                    return ExecutorResult(status="held",
+                                          reason_code="request_spec_mismatch",
+                                          sent=False)
+            if "stage" in spec_d and spec_d["stage"] is not None \
+                    and spec_d["stage"] != request.stage:
+                return ExecutorResult(status="held",
+                                      reason_code="request_spec_mismatch",
+                                      sent=False)
+            if "stage_id" in spec_d and spec_d["stage_id"] is not None \
+                    and spec_d["stage_id"] != request.stage:
+                return ExecutorResult(status="held",
+                                      reason_code="request_spec_mismatch",
+                                      sent=False)
+        res = gate.run(request, entry.executor, spec, prompt,
+                       gate_action=gate_action, approval_token=approval_token,
+                       preflight=preflight, consent_verifier=consent,
+                       adapter_id=str(adapter_id))
+        if res.kind == "ok":
+            return ExecutorResult(status="ok", answer=str(res.answer or ""),
+                                  sent=True)
+        if res.kind == "unknown":
             return ExecutorResult(status="unknown_result",
-                                  reason_code=exc.reason_code,
+                                  reason_code=res.reason or "unknown_result",
                                   sent=True, unknown=True)
-        except Exception:
-            return ExecutorResult(status="unknown_result",
-                                  reason_code="unknown_result",
-                                  sent=True, unknown=True)
-        return _normalize_executor_result(raw)
+        if res.kind == "not_sent":
+            return ExecutorResult(status="unavailable",
+                                  reason_code=res.reason, sent=False)
+        return ExecutorResult(status="held", reason_code=res.reason, sent=False)
 
 
 def _status_of(value: Any, default: str = "unverified") -> str:
     if isinstance(value, str) and value:
         return value
-    if isinstance(value, dict) and value.get("status"):
-        return str(value["status"])
+    if isinstance(value, dict) and isinstance(value.get("status"), str) \
+            and value.get("status"):
+        return value["status"]
     if value is True:
         return "ready"
     return default
@@ -413,26 +629,83 @@ def _normalize_verify_result(raw: Any) -> tuple[str, str, dict]:
     return "unverified", "unverified", {}
 
 
+_OK_STATUSES = ("ok",)
+_UNKNOWN_STATUSES = ("unknown_result", "unknown")
+# 未送信が確実と明示できる状態だけ。それ以外の未知の状態は結果不明に倒す。
+_NOT_SENT_STATUSES = ("unavailable", "held", "limited", "rate_limited")
+
+
 def _normalize_executor_result(raw: Any) -> ExecutorResult:
+    """実行器の戻り値を全型で同じ規則に正規化する (P0-04)。
+
+    - 成功は「status が明示的に ok で、answer が文字列」のときだけ。
+      空辞書・単独の False/None・数値などは成功にしない (結果不明)。
+    - 未送信として代替を許すのは、status が未送信系で、かつ ``sent`` が明示的に
+      False のときだけ。ExecutorResult でも辞書でも同じ。
+    - 'unknown_result' / 'unknown' は sent / unknown に関係なく結果不明。
+    - それ以外 (未知の status・欠落・型違い) はすべて結果不明。
+    """
+    unknown = ExecutorResult(status="unknown_result",
+                             reason_code="unknown_result", sent=True,
+                             unknown=True)
     if isinstance(raw, ExecutorResult):
-        return raw
-    if isinstance(raw, dict):
-        status = str(raw.get("status") or "ok")
-        return ExecutorResult(
-            status=status, answer=str(raw.get("answer") or ""),
-            reason_code=str(raw.get("reason_code") or ""),
-            sent=bool(raw.get("sent", status == "ok")),
-            unknown=bool(raw.get("unknown", False)))
-    if raw is None:
+        status, answer, reason = raw.status, raw.answer, raw.reason_code
+        sent, flagged_unknown = raw.sent, raw.unknown
+        if type(flagged_unknown) is not bool or (
+                sent is not None and type(sent) is not bool):
+            return unknown
+    elif isinstance(raw, dict):
+        status = raw.get("status")
+        # 回答欠落を空文字列の成功にしない (P0-04)。成功には answer が必要。
+        answer = raw.get("answer") if "answer" in raw else None
+        reason = raw.get("reason_code", "")
+        sent = raw.get("sent")
+        unknown_flag = raw.get("unknown", False)
+        if type(unknown_flag) is not bool or (
+                sent is not None and type(sent) is not bool):
+            return unknown  # 不正な型は厳密に拒否 (結果不明)
+        flagged_unknown = unknown_flag
+    elif isinstance(raw, str):
+        if not raw.strip():
+            return unknown  # 空文字列の戻り値は成功にしない
+        return ExecutorResult(status="ok", answer=raw, sent=True)
+    else:
+        return unknown
+    if not isinstance(status, str) or not status:
+        return unknown
+    raw_reason = str(reason or "").strip()
+    reason = safe_reason_code(reason, "")
+    if raw_reason and not reason:
+        # 許可リスト外の理由コードを空に落とすと「代替可」の既定理由に化ける。
+        # 未登録のまま印を残し、ゲート側で代替せず保留にする (Astra第5回 C-2③)。
+        reason = "reason_unregistered"
+    if status in _UNKNOWN_STATUSES or flagged_unknown:
         return ExecutorResult(status="unknown_result",
-                              reason_code="unknown_result",
+                              reason_code=reason or "unknown_result",
                               sent=True, unknown=True)
-    return ExecutorResult(status="ok", answer=str(raw), sent=True)
+    if status in _OK_STATUSES:
+        if not isinstance(answer, str) or not answer.strip():
+            return unknown
+        if sent is False:
+            # 回答があるのに「送っていない」は矛盾 (P0-04)。成功へ丸めず結果不明。
+            return unknown
+        return ExecutorResult(status="ok", answer=answer, reason_code=reason,
+                              sent=True)
+    if status in _NOT_SENT_STATUSES and sent is False:
+        if isinstance(answer, str) and answer.strip():
+            # 未送信なのに回答がある矛盾は代替せず結果不明 (P0-04)
+            return unknown
+        return ExecutorResult(status=status,
+                              answer=answer if isinstance(answer, str) else "",
+                              reason_code=reason, sent=False)
+    return ExecutorResult(status="unknown_result",
+                          reason_code=reason or "unknown_result",
+                          sent=True, unknown=True)
 
 
 __all__ = [
     "AdapterEntry", "AdapterRegistry", "DefinitiveUnavailable",
-    "ExecutorResult", "LimitedUnavailable", "RUNTIME_STATUSES",
+    "ExecutorResult", "LimitedUnavailable", "NotSent", "RUNTIME_STATUSES",
     "REASON_CODES", "RateLimitUnavailable", "RateLimited",
-    "UnknownResultError",
+    "UnknownResultError", "ALLOWED_REASON_CODES", "safe_reason_code",
 ]

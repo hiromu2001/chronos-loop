@@ -136,14 +136,16 @@ def _location_kind(realpath: str) -> str:
 
 
 def _fingerprint(path: Path, info) -> dict:
-    sha = None
-    if info.st_size <= HASH_LIMIT_BYTES:
-        digest = hashlib.sha256()
-        with open(path, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                digest.update(chunk)
-        sha = digest.hexdigest()
-    return {"size": info.st_size, "mtime_ns": info.st_mtime_ns, "sha256": sha}
+    """実行ファイルの同一性フィンガープリント。
+
+    サイズ上限で SHA-256 を省略しない (1MB チャンクのストリーム計算で
+    大きな実行ファイルでも SHA を必ず取る。P0-03)。"""
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return {"size": info.st_size, "mtime_ns": info.st_mtime_ns,
+            "sha256": digest.hexdigest()}
 
 
 def probe_known_cli(known: KnownCli, *, path_env: str | None, root,
@@ -191,8 +193,8 @@ def detect_clis(store, profile, *, consent_targets, consent_id=None,
                 now=None) -> dict:
     """許可された系統の既知CLIだけを調べ、結果を VM 内に保存する。
 
-    選ばれていない系統・許可されていない系統は調べずに
-    ``not_selected`` / ``probe_not_approved`` として一覧に出す。
+    選ばれていない系統は調べず、一覧にも保存にも出さない。許可されて
+    いない選択済みの系統は ``probe_not_approved`` として一覧に出す。
     profile は書き換えない。
     """
     if path_env is None:
@@ -202,10 +204,9 @@ def detect_clis(store, profile, *, consent_targets, consent_id=None,
     entries: dict[str, dict] = {}
     for known in KNOWN_CLIS.values():
         if known.family not in selected:
-            entries[known.adapter_id] = {
-                "adapter": known.adapter_id, "family": known.family,
-                "label": known.label, "found": False,
-                "state": "not_probed", "reason_code": "not_selected"}
+            # 選んでいない系統は調べないだけでなく、出力にも保存にも載せない
+            # (通常出力は選択対象に限る。受入16)
+            continue
         elif known.family not in consented:
             entries[known.adapter_id] = {
                 "adapter": known.adapter_id, "family": known.family,
@@ -241,8 +242,14 @@ def load_entries(store) -> dict:
 
 
 def identity_matches(entry) -> bool:
-    """記録済み実行ファイルが今も同一か (起動前に照合し直す)。"""
+    """記録済み実行ファイルが今も同一か (起動前に照合し直す)。
+
+    SHA-256 が必須。欠落 (サイズと更新時刻だけの弱い一致) は保留にする (P0-03)。"""
     if not isinstance(entry, dict) or not entry.get("realpath"):
+        return False
+    expected_sha = entry.get("sha256")
+    if not isinstance(expected_sha, str) or len(expected_sha) != 64 \
+            or any(c not in "0123456789abcdef" for c in expected_sha.lower()):
         return False
     real = Path(entry["realpath"])
     try:
@@ -253,12 +260,10 @@ def identity_matches(entry) -> bool:
         return False
     if info.st_size != entry.get("size"):
         return False
-    if entry.get("sha256"):
-        if info.st_size > HASH_LIMIT_BYTES:
-            return False
-        return _fingerprint(real, info)["sha256"] == entry["sha256"]
-    # 64MB 超は size と mtime だけの弱い照合 (設計 §10 の仮決定)
-    return info.st_mtime_ns == entry.get("mtime_ns")
+    try:
+        return _fingerprint(real, info)["sha256"] == expected_sha.lower()
+    except OSError:
+        return False
 
 
 def sanitized_entry(entry: dict) -> dict:
