@@ -301,7 +301,27 @@ def publish_set(out_dir, files: dict, *, only_if_changed: bool = False,
                 pass
         changed.append(name)
     if only_if_changed and not changed and existing_dir is not None:
-        return []
+        # 内容が同じでも欠けた公開リンクを復旧する (R08)。
+        # 異なる内容の通常ファイルは上の _migrate_legacy_files で既に保留済み。
+        repaired: list[str] = []
+        expected_base = "current"
+        for name in verified:
+            target = out / name
+            expected_link = os.path.join(expected_base, name)
+            if target.is_dir() and not target.is_symlink():
+                raise PublishError(f"{name}: 同名ディレクトリがあるため公開できない")
+            if not target.exists() and not target.is_symlink():
+                _ensure_link(out, name)
+                repaired.append(name)
+            elif target.is_symlink() and os.readlink(target) != expected_link:
+                if target.exists() and not _same_bytes(target, existing_dir / name):
+                    raise PublishError(
+                        f"{name}: 既存の別リンクが現行版と食い違うため置換しません")
+                _ensure_link(out, name)
+                repaired.append(name)
+        if repaired:
+            _fsync_dir(out)
+        return repaired
 
     # 切替後にリンク作成で失敗して current を壊さないよう、障害物
     # (同名ディレクトリ等) は切替前に検出する (PRE-C08)。

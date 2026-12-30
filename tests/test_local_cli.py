@@ -208,7 +208,7 @@ class LocalCliTest(unittest.TestCase):
         data["folds"].append(dict(data["folds"][0]))
         inbox.write_text(json.dumps(data), encoding="utf-8")
         result, code = run_once(self.root)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertEqual(result["executed"], 0)
         self.assertEqual(result["done"], 0)
         self.assertEqual(result["outcomes"][0]["outcome"], "invalid_input")

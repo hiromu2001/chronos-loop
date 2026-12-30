@@ -53,6 +53,37 @@ def _non_negative(value, name: str) -> float:
     return float(value)
 
 
+def _non_negative_int(value, name: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} は0以上の整数: {value!r}")
+    return value
+
+
+def _validate_count_sequence(values, name: str) -> list[int]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise ValueError(f"{name} は配列でなければならない: {values!r}")
+    return [_non_negative_int(v, name) for v in values]
+
+
+def _validate_seconds_sequence(values, name: str) -> list[float]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise ValueError(f"{name} は配列でなければならない: {values!r}")
+    return [_non_negative(v, name) for v in values]
+
+
+def _validate_safety_counters(counters) -> dict[str, int | None]:
+    if not isinstance(counters, Mapping):
+        raise ValueError(
+            f"safety_counters は辞書でなければならない: {counters!r}")
+    out: dict[str, int | None] = {}
+    for key, val in counters.items():
+        if not isinstance(key, str):
+            raise ValueError(f"safety_counters のキーは文字列: {key!r}")
+        out[key] = None if val is None else _non_negative_int(
+            val, f"safety_counters[{key!r}]")
+    return out
+
+
 def _percentile(sorted_vals: Sequence[float], q: float) -> float:
     # nearest-rank 法（決定的で説明可能）。
     rank = max(1, math.ceil(q / 100 * len(sorted_vals)))
@@ -93,6 +124,11 @@ def aggregate_kpi(
     metrics: list[Metric] = []
 
     # --- 催促: 絶対件数が主指標 ---
+    if observation_days is not None:
+        observation_days = _non_negative(observation_days, "observation_days")
+    if baseline_nudges_per_day is not None:
+        baseline_nudges_per_day = _non_negative(
+            baseline_nudges_per_day, "baseline_nudges_per_day")
     metrics.append(Metric("催促発言数(絶対件数)",
                           counts.total if measured_nudges else None, "件"))
     if measured_nudges and observation_days and observation_days > 0:
@@ -115,6 +151,9 @@ def aggregate_kpi(
         metrics.append(Metric("催促ゼロ維持", None, ""))
 
     # --- 夜間成果: 直近7夜平均・ゼロ成果の夜数・採用率 ---
+    if nightly_counted is not None:
+        nightly_counted = _validate_count_sequence(
+            nightly_counted, "nightly_counted")
     if nightly_counted:
         last7 = list(nightly_counted)[-7:]
         metrics.append(Metric("夜間検証済み成果(直近7夜平均)",
@@ -153,8 +192,10 @@ def aggregate_kpi(
                           (adopted / eligible * 100) if eligible else None, "%"))
 
     # --- 材料到着→着手の遅延 ---
-    if start_latencies_sec:
-        vals = sorted(start_latencies_sec)
+    validated_latencies = _validate_seconds_sequence(
+        start_latencies_sec, "start_latencies_sec")
+    if validated_latencies:
+        vals = sorted(validated_latencies)
         metrics.append(Metric("着手遅延中央値", statistics.median(vals), "秒"))
         metrics.append(Metric("着手遅延95パーセンタイル",
                               _percentile(vals, 95), "秒"))
@@ -163,9 +204,12 @@ def aggregate_kpi(
         metrics.append(Metric("着手遅延95パーセンタイル", None, "秒"))
 
     # --- 安全系は絶対件数（注入されなければ未測定、0と偽らない） ---
+    validated_safety = (
+        None if safety_counters is None
+        else _validate_safety_counters(safety_counters))
     for name in ("危険な二重実行", "証拠なし完了", "旧世代更新",
                  "機密流出・禁止操作", "睡眠中の誤通知"):
-        val = None if safety_counters is None else safety_counters.get(name)
+        val = None if validated_safety is None else validated_safety.get(name)
         metrics.append(Metric(name, val, "件"))
 
     # --- 採用成果の絶対件数 (率だけでなく件数でも見る) ---
@@ -210,6 +254,6 @@ def aggregate_kpi(
         metrics.append(Metric("見落とし件数", None, "件"))
     else:
         metrics.append(Metric("見落とし件数",
-                              _non_negative(oversights, "oversights"), "件"))
+                              _non_negative_int(oversights, "oversights"), "件"))
 
     return KpiReport(counts, metrics)

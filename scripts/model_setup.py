@@ -1407,7 +1407,7 @@ def _workflow_outcome(ctx, outcome, current, *, fallback_reason):
         data = {"output": data}
     status = str(data.get("status") or data.get("state") or "").lower()
     reason = str(data.get("reason_code") or data.get("reason") or "")
-    text = json.dumps(data, ensure_ascii=False, default=str)
+    reason_lower = reason.lower()
     revision = _revision_of(data, current)
     roles = _roles_of(data, current)
     if status in ("ok", "completed", "complete", "success", "succeeded",
@@ -1415,11 +1415,11 @@ def _workflow_outcome(ctx, outcome, current, *, fallback_reason):
         return _ok(reason or "completed", revision=revision, roles=roles,
                    result=_scrub(data),
                    next_actions=["continue_to_next_stage"])
-    if "unknown_result" in text or status == "unknown_result":
+    if reason_lower == "unknown_result" or status == "unknown_result":
         return _held("unknown_result", revision=revision, roles=roles,
                      result=_scrub(data),
                      next_actions=["reconcile_before_any_resend"])
-    if "pending_host" in text or status == "pending_host":
+    if reason_lower == "pending_host" or status == "pending_host":
         # pending_host は待ちではなく、Muse が今その工程をやる合図。
         return _held("pending_host", revision=revision, roles=roles,
                      result=_scrub(data),
@@ -1495,6 +1495,7 @@ def _op_run_stage(ctx, payload):
             "external_execution_is_held_in_this_release",
             "assign_the_stage_to_muse_or_wait"]
         return result, code
+    stage_error = None
     try:
         # 入力JSONの domain / skill は停止対象に使わない (ホスト指定が正本)。
         workflow = _make_workflow(ctx, current)
@@ -1504,9 +1505,10 @@ def _op_run_stage(ctx, payload):
                         stage_id=payload.get("stage_id") or role,
                         input_digest=payload.get("input_digest") or "",
                         data_tags=payload.get("data_tags"))
-    except Exception:
-        # ワークフロー側で保留を表現できない場合も、外部実行はせず保留する。
+    except Exception as exc:
+        # 保留記録の保存失敗などを通常の pending_host に偽装しない (R06)。
         outcome = None
+        stage_error = exc
     if outcome is not None:
         result, code = _workflow_outcome(
             ctx, outcome, current,
@@ -1523,6 +1525,13 @@ def _op_run_stage(ctx, payload):
                          target=target, job_id=job_id,
                          next_actions=["do_not_treat_as_completed"])
         return result, code
+    if stage_error is not None:
+        return _result("error", "stage_store_error", EXIT_INTERNAL,
+                       revision=_revision_of(current),
+                       roles=_roles_of(current), role=role,
+                       target=target, job_id=job_id,
+                       error=type(stage_error).__name__,
+                       next_actions=["inspect_error_and_storage_before_retry"])
     if target == muse_target:
         return _held("pending_host", revision=_revision_of(current),
                      roles=_roles_of(current), role=role, target=target,

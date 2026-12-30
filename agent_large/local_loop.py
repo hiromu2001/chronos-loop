@@ -6,6 +6,8 @@
 
 終了コード: 0=正常・変化なし・通常の承認待ち、1=実行/検証の失敗、
 2=入力・設定不正（未初期化含む）、3=停止中または照合が必要で進めない。
+複数理由併存時の優先順: 3 > 2 > 1 > 0（個別の理由は結果JSONの
+``exit_reasons`` にすべて残す）。
 """
 from __future__ import annotations
 
@@ -86,7 +88,7 @@ class LocalLoopError(RuntimeError):
 
 class InputInvalid(LocalLoopError):
     def __init__(self, message: str):
-        super().__init__(message, exit_code=1)
+        super().__init__(message, exit_code=2)
 
 
 def _paths(root: Path) -> dict[str, Path]:
@@ -307,7 +309,11 @@ def _read_experiment(root: Path, step: Mapping) -> tuple[dict | None, str, str |
     except (UnicodeDecodeError, ValueError) as exc:
         return None, hashlib.sha256(raw_bytes).hexdigest(), \
             f"入力JSONが不正です: {exc}"
-    version = contract_input_version(data)
+    try:
+        version = contract_input_version(data)
+    except ValueError as exc:
+        return None, hashlib.sha256(raw_bytes).hexdigest(), \
+            f"入力数値が不正です: {exc}"
     try:
         _validate_experiment(data, step.get("expected_fold_ids"))
     except InputInvalid as exc:
@@ -395,16 +401,35 @@ def compare_experiment(data: Mapping, input_version: str) -> dict:
     }
 
 
+def _is_finite_number(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) \
+        and math.isfinite(value)
+
+
 def _fmt(value: float) -> str:
+    if not _is_finite_number(value):
+        raise ValueError(f"非有限または非数値です: {value!r}")
     return f"{value:.3f}" if abs(value) < 100 else f"{value:.6g}"
 
 
 def _summary_line(result: Mapping) -> str:
+    for key in ("baseline_mean", "candidate_mean", "delta"):
+        if not _is_finite_number(result.get(key)):
+            raise ValueError(
+                f"{key} が有限数値ではありません: {result.get(key)!r}")
+    worst_fold = result.get("worst_fold")
+    if not isinstance(worst_fold, Mapping) \
+            or not _is_finite_number(worst_fold.get("delta")):
+        raise ValueError("worst_fold が不正です")
+    for key in ("fold_count", "wins", "losses"):
+        if isinstance(result.get(key), bool) \
+                or not isinstance(result.get(key), int):
+            raise ValueError(f"{key} が整数ではありません")
     return (f"実験 {result['experiment_id']} の比較が完了しました。"
             f"{result['fold_count']}分割の平均{str(result['metric']).upper()}は"
             f"{_fmt(result['baseline_mean'])}から{_fmt(result['candidate_mean'])}"
             f"（差 {_fmt(result['delta'])}、{result['wins']}勝{result['losses']}敗）。"
-            f"{result['worst_fold']['id']}では{_fmt(abs(result['worst_fold']['delta']))}"
+            f"{worst_fold['id']}では{_fmt(abs(worst_fold['delta']))}"
             f"{'悪化' if result['losses'] else 'の差'}しています。")
 
 
@@ -449,30 +474,48 @@ def _ledger_snapshot(root: Path) -> dict:
                                                 int(r["epoch"]))
             revision = conn.execute(
                 "SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
-            legacy_unverified = 0
+            run_pins: dict[str, dict] = {}
+            if "run_pins" in tables:
+                for r in conn.execute(
+                        "SELECT task_id, run_id, attempt_no, input_version, "
+                        "spec_hash, required, effect_key, id "
+                        "FROM run_pins ORDER BY id"):
+                    d = dict(r)
+                    d["required"] = json.loads(d["required"]) \
+                        if isinstance(d["required"], str) else d["required"]
+                    run_pins[d["task_id"]] = d
+            legacy_unverified_ids: set[str] = set()
             if "legacy_task_flags" in tables:
-                legacy_unverified = conn.execute(
-                    "SELECT COUNT(*) FROM legacy_task_flags "
-                    "WHERE flag='legacy_unverified'").fetchone()[0]
+                for r in conn.execute(
+                        "SELECT task_id FROM legacy_task_flags "
+                        "WHERE flag='legacy_unverified'"):
+                    legacy_unverified_ids.add(r[0])
+            legacy_unverified = len(legacy_unverified_ids)
             if "schema_meta" in tables and "evidence_records" in tables:
                 # 旗が個別に欠落していても、検証済みの証拠を持たない完了は
                 # 未再検証に数える (Astra第5回 C-5)。旗付きとの重複は除く。
-                legacy_unverified = conn.execute(
-                    "SELECT COUNT(*) FROM tasks t WHERE t.state='done' AND ("
-                    " EXISTS (SELECT 1 FROM legacy_task_flags f WHERE "
-                    "  f.task_id=t.task_id AND f.flag='legacy_unverified') "
-                    " OR NOT EXISTS (SELECT 1 FROM evidence_records v WHERE "
-                    "  v.task_id=t.task_id AND v.verdict='verified'))"
-                ).fetchone()[0] if "legacy_task_flags" in tables else \
-                    conn.execute(
-                        "SELECT COUNT(*) FROM tasks t WHERE t.state='done' "
+                if "legacy_task_flags" in tables:
+                    rows = conn.execute(
+                        "SELECT t.task_id FROM tasks t WHERE t.state='done' AND ("
+                        " EXISTS (SELECT 1 FROM legacy_task_flags f WHERE "
+                        "  f.task_id=t.task_id AND f.flag='legacy_unverified') "
+                        " OR NOT EXISTS (SELECT 1 FROM evidence_records v WHERE "
+                        "  v.task_id=t.task_id AND v.verdict='verified'))"
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT t.task_id FROM tasks t WHERE t.state='done' "
                         "AND NOT EXISTS (SELECT 1 FROM evidence_records v "
                         "WHERE v.task_id=t.task_id AND v.verdict='verified')"
-                    ).fetchone()[0]
+                    ).fetchall()
+                legacy_unverified_ids = {r[0] for r in rows}
+                legacy_unverified = len(legacy_unverified_ids)
             return {"tasks": tasks, "effects": effects, "leases": leases,
+                    "run_pins": run_pins,
                     "taken_at": float(time.time()),
                     "revision": int(revision),
-                    "legacy_unverified": int(legacy_unverified)}
+                    "legacy_unverified": int(legacy_unverified),
+                    "legacy_unverified_ids": legacy_unverified_ids}
         finally:
             conn.execute("ROLLBACK")
     finally:
@@ -647,26 +690,21 @@ def status(root: str | Path) -> tuple[dict, int]:
     goals = _load_goals(root)
     snap = _ledger_snapshot(root)
     disabled = _load_disabled(root)
-    tasks, effects = snap["tasks"], snap["effects"]
+    plans = _plans(root, goals)
+    inspected = _inspect_runtime_state(root, plans, snap)
+    tasks = snap["tasks"]
     by_state: dict[str, int] = {}
     for t in tasks:
         by_state[t["state"]] = by_state.get(t["state"], 0) + 1
-    # 実行中 (タスクが running の dispatching) は照合待ちに含めない。
-    # 実行中と回復待ちを二重に数えない (R11)。
-    # 共通判定 dispatching_is_alive (資源・世代・期限・取得時刻の一致) を使い、
-    # 失効・世代不一致の dispatching は照合待ちにする (run と同じ。R11)。
-    from agent_large.ui.live import dispatching_is_alive
-    leases = snap.get("leases") or {}
-    taken_at = float(snap.get("taken_at", 0.0))
-    needs_reconcile = [
-        e for e in effects
-        if e["status"] in ("intent", "unknown")
-        or (e["status"] == "dispatching"
-            and not dispatching_is_alive(e, leases, taken_at))]
+    needs_reconcile_tasks = inspected["needs_reconcile_tasks"]
+    needs_reconcile_details = [
+        {"task_id": tid, "reasons": inspected["reconcile_reasons"][tid]}
+        for tid in needs_reconcile_tasks
+    ]
     waiting = [t for t in tasks
                if t["state"] in ("blocked-gate", "blocked-user-fact")]
     done_times = [t["updated_at"] for t in tasks if t["state"] == "done"]
-    confirmed_times = [e["updated_at"] for e in effects
+    confirmed_times = [e["updated_at"] for e in snap["effects"]
                        if e["status"] == "confirmed"]
     last = max(done_times + confirmed_times, default=None)
     reports = []
@@ -711,8 +749,9 @@ def status(root: str | Path) -> tuple[dict, int]:
         "waiting_breakdown": {
             "blocked-gate": by_state.get("blocked-gate", 0),
             "blocked-user-fact": by_state.get("blocked-user-fact", 0)},
-        "needs_reconcile": len(needs_reconcile),
-        "needs_reconcile_tasks": sorted({e["task_id"] for e in needs_reconcile}),
+        "needs_reconcile": len(needs_reconcile_tasks),
+        "needs_reconcile_tasks": needs_reconcile_tasks,
+        "needs_reconcile_details": needs_reconcile_details,
         "disabled": disabled,
         "last_success_at": (datetime.fromtimestamp(last, timezone.utc)
                             .isoformat() if last else None),
@@ -725,7 +764,7 @@ def status(root: str | Path) -> tuple[dict, int]:
         "legacy_unverified_done": snap["legacy_unverified"],
         "external_submissions": 0,
     }
-    exit_code = 3 if (disabled["all"] or needs_reconcile) else 0
+    exit_code = 3 if (disabled["all"] or needs_reconcile_tasks) else 0
     return result, exit_code
 
 
@@ -753,32 +792,68 @@ def _safe_segment(text: str) -> str:
 
 
 def _plans(root: Path, goals: list[dict]) -> list[dict]:
-    plans = []
+    """2段階計画作成: まず各工程のタスクIDを確定し、次に依存と確認依頼を解決する。"""
+    plans: list[dict] = []
     for goal in goals:
         domain = canonical_domain_id(str(goal["domain"]))
         steps = {s["step_id"]: s for s in goal["steps"]}
+        goal_plans_by_step: dict[str, dict] = {}
+        goal_plans: list[dict] = []
+        # Pass 1: 各 experiment_compare 工程の入力版とタスクIDを確定
         for step in goal["steps"]:
             if step["handler"] != "experiment_compare":
                 continue
             data, version, error = _read_experiment(root, step)
-            review_step = next(
-                (s for s in goal["steps"]
-                 if s["handler"] == "user_review"
-                 and step["step_id"] in s.get("depends_on", [])), None)
             spec = {"handler": step["handler"],
                     "expected_fold_ids": step.get("expected_fold_ids"),
                     "aggregation": "mean_of_fold_scores"}
-            plans.append({
+            plan = {
                 "goal": goal, "step": step, "domain": domain,
                 "data": data, "input_version": version, "error": error,
                 "spec_hash": contract_spec_hash(spec),
                 "task_id": f"{goal['goal_id']}:{step['step_id']}:{version[:12]}",
-                "review_step": review_step,
-                "review_task_id": (
-                    f"{goal['goal_id']}:{review_step['step_id']}:{version[:12]}"
-                    if review_step else None),
+                "dep_steps": list(step.get("depends_on", [])),
+                "dep_task_ids": [],
+                "review_steps": [],
+                "review_step": None,
+                "review_task_id": None,
                 "steps": steps,
-            })
+            }
+            goal_plans_by_step[step["step_id"]] = plan
+            goal_plans.append(plan)
+        # Pass 2: 親工程のタスクIDで依存を解決し、全 user_review をひも付ける
+        review_by_step: dict[str, tuple[dict, str]] = {}
+        for step in goal["steps"]:
+            if step["handler"] != "user_review":
+                continue
+            deps = list(step.get("depends_on", []))
+            for dep in deps:
+                parent = goal_plans_by_step.get(dep)
+                if parent is None:
+                    continue
+                parent["review_steps"].append(step)
+                review_id = (
+                    f"{goal['goal_id']}:{step['step_id']}:"
+                    f"{parent['input_version'][:12]}")
+                review_by_step[step["step_id"]] = (step, review_id)
+        for plan in goal_plans:
+            resolved_deps: list[str] = []
+            for dep in plan["dep_steps"]:
+                if dep in goal_plans_by_step:
+                    resolved_deps.append(goal_plans_by_step[dep]["task_id"])
+                elif dep in review_by_step:
+                    resolved_deps.append(review_by_step[dep][1])
+                else:
+                    resolved_deps.append(
+                        f"{goal['goal_id']}:{dep}:{plan['input_version'][:12]}")
+            plan["dep_task_ids"] = resolved_deps
+            if plan["review_steps"]:
+                first_review = plan["review_steps"][0]
+                plan["review_step"] = first_review
+                plan["review_task_id"] = (
+                    f"{goal['goal_id']}:{first_review['step_id']}:"
+                    f"{plan['input_version'][:12]}")
+            plans.append(plan)
     return plans
 
 
@@ -797,26 +872,141 @@ def _effect_input(plan: dict) -> str:
     return str(plan["input_version"])
 
 
-def _artifact_paths(root: Path, plan: dict) -> tuple[Path, Path]:
+def _artifact_dir(root: Path, plan: dict) -> Path:
     exp = _safe_segment(str((plan["data"] or {}).get("experiment_id", "unknown")))
-    directory = _paths(root)["artifacts"] / exp / plan["input_version"][:16]
-    return directory / "comparison.json", directory / "verification.json"
+    return _paths(root)["artifacts"] / exp / plan["input_version"][:16]
+
+
+def _verification_path(root: Path, plan: dict, attempt_no: int = 1) -> Path:
+    """検証記録はタスクと試行で分離する (共有 comparison.json でも上書きしない)。"""
+    directory = _artifact_dir(root, plan)
+    task_seg = _safe_segment(plan["task_id"])
+    task_hash = hashlib.sha256(plan["task_id"].encode("utf-8")).hexdigest()[:8]
+    attempt = int(attempt_no) if attempt_no and int(attempt_no) >= 1 else 1
+    return (directory / "verifications" / f"{task_seg}-{task_hash}"
+            / f"attempt-{attempt}" / "verification.json")
+
+
+def _artifact_paths(root: Path, plan: dict,
+                    attempt_no: int = 1) -> tuple[Path, Path]:
+    directory = _artifact_dir(root, plan)
+    return directory / "comparison.json", _verification_path(
+        root, plan, attempt_no=attempt_no)
 
 
 def _expected_comparison(plan: dict) -> dict:
     return compare_experiment(plan["data"], plan["input_version"])
 
 
-def _artifact_state(root: Path, plan: dict) -> tuple[str, dict | None]:
-    """('valid'|'absent'|'invalid', summary) 。照合の根拠にする。"""
-    comparison_path, verification_path = _artifact_paths(root, plan)
+def _json_strict_equal(a: Any, b: Any) -> bool:
+    """bool と int/float を混同せず、非有限数も拒否する厳密比較。"""
+    if type(a) is bool or type(b) is bool:
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        if not (math.isfinite(a) and math.isfinite(b)):
+            return False
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return set(a.keys()) == set(b.keys()) and all(
+            _json_strict_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(
+            _json_strict_equal(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _default_run_id(plan: dict) -> str:
+    return f"{plan['task_id']}@{plan['input_version'][:16]}"
+
+
+def _resolve_verification_path(root: Path, plan: dict,
+                               *, verification_ref: str | None = None,
+                               attempt_no: int = 1) -> Path:
+    if verification_ref:
+        candidate = (root / verification_ref).resolve()
+        try:
+            candidate.relative_to(_paths(root)["artifacts"].resolve())
+        except ValueError:
+            return _verification_path(root, plan, attempt_no=attempt_no)
+        return candidate
+    return _verification_path(root, plan, attempt_no=attempt_no)
+
+
+def _check_verification_record(
+    root: Path, plan: dict, comparison_path: Path, verification_path: Path,
+    ev, *, expected_run_id: str | None = None,
+    expected_attempt_no: int | None = None,
+) -> str:
+    """('valid'|'verification_missing'|'verification_invalid') を返す。"""
+    artifacts_root = _paths(root)["artifacts"].resolve()
+    try:
+        resolved = verification_path.resolve()
+        resolved.relative_to(artifacts_root)
+    except ValueError:
+        return "verification_invalid"
+    if not verification_path.exists():
+        return "verification_missing"
+    if not verification_path.is_file():
+        return "verification_invalid"
+    try:
+        rec = json.loads(verification_path.read_text(encoding="utf-8"),
+                         parse_constant=_reject_constant)
+    except (OSError, ValueError):
+        return "verification_invalid"
+    if not isinstance(rec, dict):
+        return "verification_invalid"
+    if rec.get("verdict") != "verified":
+        return "verification_invalid"
+    if rec.get("task_id") != plan["task_id"]:
+        return "verification_invalid"
+    if rec.get("input_version") != plan["input_version"]:
+        return "verification_invalid"
+    if rec.get("spec_hash") != plan["spec_hash"]:
+        return "verification_invalid"
+    expected_artifact_ref = str(comparison_path.relative_to(root))
+    if rec.get("artifact_ref") != expected_artifact_ref:
+        return "verification_invalid"
+    if rec.get("sha256") != ev.sha256:
+        return "verification_invalid"
+    rec_bytes = rec.get("bytes")
+    if isinstance(rec_bytes, bool) or rec_bytes != ev.size:
+        return "verification_invalid"
+    # 実行IDと試行番号が欠落している旧形式記録は、このタスクへの帰属を
+    # 証明できないため自動で付け替えない。
+    rec_run_id = rec.get("run_id")
+    if not isinstance(rec_run_id, str) or not rec_run_id:
+        return "verification_invalid"
+    if expected_run_id is not None and rec_run_id != expected_run_id:
+        return "verification_invalid"
+    rec_attempt = rec.get("attempt_no")
+    if isinstance(rec_attempt, bool) or not isinstance(rec_attempt, int) \
+            or rec_attempt < 1:
+        return "verification_invalid"
+    if expected_attempt_no is not None and rec_attempt != int(expected_attempt_no):
+        return "verification_invalid"
+    return "valid"
+
+
+def _artifact_state(root: Path, plan: dict, *,
+                    verification_ref: str | None = None,
+                    run_id: str | None = None,
+                    attempt_no: int | None = None,
+                    require_verification: bool = True) -> tuple[str, dict | None]:
+    """('valid'|'absent'|'invalid'|'verification_missing'|'verification_invalid', summary)。"""
+    comparison_path, default_verification_path = _artifact_paths(
+        root, plan, attempt_no=attempt_no or 1)
+    verification_path = _resolve_verification_path(
+        root, plan, verification_ref=verification_ref,
+        attempt_no=attempt_no or 1) if verification_ref else default_verification_path
     if not comparison_path.exists():
         return "absent", None
     try:
         actual = json.loads(comparison_path.read_text(encoding="utf-8"),
                             parse_constant=_reject_constant)
         expected = _expected_comparison(plan)
-        if actual != expected:
+        if not _json_strict_equal(actual, expected):
             return "invalid", None
         verifier = EvidenceVerifier(
             allowed_root=str(_paths(root)["artifacts"]))
@@ -827,6 +1017,12 @@ def _artifact_state(root: Path, plan: dict) -> tuple[str, dict | None]:
         if not result.passed or not result.evidences:
             return "invalid", None
         ev = result.evidences[0]
+        if require_verification:
+            vstate = _check_verification_record(
+                root, plan, comparison_path, verification_path, ev,
+                expected_run_id=run_id, expected_attempt_no=attempt_no)
+            if vstate != "valid":
+                return vstate, None
         summary = {
             "experiment_id": expected["experiment_id"],
             "artifact_ref": str(comparison_path.relative_to(root)),
@@ -838,12 +1034,36 @@ def _artifact_state(root: Path, plan: dict) -> tuple[str, dict | None]:
             "sha256": ev.sha256, "bytes": ev.size,
         }
         return "valid", summary
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
         return "invalid", None
 
 
-def _write_artifact(root: Path, plan: dict) -> dict:
-    comparison_path, verification_path = _artifact_paths(root, plan)
+def _write_verification_receipt(root: Path, plan: dict,
+                                comparison_path: Path,
+                                verification_path: Path,
+                                result, *, run_id: str,
+                                attempt_no: int) -> None:
+    ev = result.evidences[0]
+    _atomic_write(verification_path, _json_bytes({
+        "verdict": result.verdict,
+        "record_hash": result.record_hash,
+        "task_id": plan["task_id"],
+        "run_id": run_id,
+        "attempt_no": int(attempt_no),
+        "input_version": plan["input_version"],
+        "spec_hash": plan["spec_hash"],
+        "artifact_ref": str(comparison_path.relative_to(root)),
+        "sha256": ev.sha256, "bytes": ev.size,
+        "verifier_version": "evidence-verifier-1",
+    }))
+
+
+def _write_artifact(root: Path, plan: dict, *,
+                    run_id: str | None = None,
+                    attempt_no: int = 1) -> dict:
+    run_id = run_id or _default_run_id(plan)
+    comparison_path, verification_path = _artifact_paths(
+        root, plan, attempt_no=attempt_no)
     expected = _expected_comparison(plan)
     _atomic_write(comparison_path, _json_bytes(expected))
     verifier = EvidenceVerifier(allowed_root=str(_paths(root)["artifacts"]))
@@ -855,61 +1075,240 @@ def _write_artifact(root: Path, plan: dict) -> dict:
         raise RuntimeError(
             "成果物の検証に失敗しました: "
             + ", ".join(v.code for v in result.violations))
-    ev = result.evidences[0]
-    _atomic_write(verification_path, _json_bytes({
-        "verdict": result.verdict,
-        "record_hash": result.record_hash,
-        "task_id": plan["task_id"],
-        "input_version": plan["input_version"],
-        "spec_hash": plan["spec_hash"],
-        "artifact_ref": str(comparison_path.relative_to(root)),
-        "sha256": ev.sha256, "bytes": ev.size,
-        "verifier_version": "evidence-verifier-1",
-    }))
-    state, summary = _artifact_state(root, plan)
+    _write_verification_receipt(
+        root, plan, comparison_path, verification_path, result,
+        run_id=run_id, attempt_no=attempt_no)
+    state, summary = _artifact_state(
+        root, plan, run_id=run_id, attempt_no=attempt_no)
     if state != "valid" or summary is None:
         raise RuntimeError("保存した成果物を再検証できませんでした")
     return summary
 
 
-def _ensure_review(ledger: Ledger, plan: dict, summary: dict) -> str | None:
-    review_step = plan["review_step"]
-    if review_step is None:
+def _reconstruct_verification(root: Path, plan: dict, *,
+                              run_id: str, attempt_no: int) -> tuple[str, dict | None]:
+    """比較ファイルが検証済みで検証記録だけ欠落している場合に再構成する。"""
+    comparison_path, verification_path = _artifact_paths(
+        root, plan, attempt_no=attempt_no)
+    if not comparison_path.is_file() or verification_path.exists():
+        return "verification_invalid", None
+    try:
+        actual = json.loads(comparison_path.read_text(encoding="utf-8"),
+                            parse_constant=_reject_constant)
+        expected = _expected_comparison(plan)
+        if not _json_strict_equal(actual, expected):
+            return "invalid", None
+        verifier = EvidenceVerifier(
+            allowed_root=str(_paths(root)["artifacts"]))
+        result = verifier.verify([EvidenceSpec(
+            path=str(comparison_path), kind="json",
+            required_keys=("experiment_id", "input_version", "baseline_mean",
+                           "candidate_mean", "delta", "folds"))])
+        if not result.passed or not result.evidences:
+            return "invalid", None
+        _write_verification_receipt(
+            root, plan, comparison_path, verification_path, result,
+            run_id=run_id, attempt_no=attempt_no)
+        return _artifact_state(
+            root, plan, run_id=run_id, attempt_no=attempt_no)
+    except (OSError, ValueError, TypeError):
+        return "verification_missing", None
+
+
+def _reconcile_reason_for_state(state: str) -> str:
+    return {
+        "absent": "完了済みですが比較成果物がありません",
+        "invalid": "比較成果物が期待値または検証条件と一致しません",
+        "verification_missing": "検証記録がありません",
+        "verification_invalid": "検証記録がタスク・試行・成果物と一致しません",
+    }.get(state, "成果物を再検証できません")
+
+
+def _select_task_effect(effects: list[dict], task_id: str) -> dict | None:
+    rows = [e for e in effects if e["task_id"] == task_id]
+    if not rows:
         return None
+    confirmed = [e for e in rows if e["status"] == "confirmed"]
+    return (confirmed[-1] if confirmed else rows[-1])
+
+
+def _inspect_runtime_state(root: Path, plans: list[dict], snap: dict) -> dict:
+    """run / status / dry-run / reports で共有する読取専用の照合判定。"""
+    from agent_large.ui.live import dispatching_is_alive
+
+    tasks = snap["tasks"]
+    effects = snap["effects"]
+    by_id = {t["task_id"]: t for t in tasks}
+    leases = snap.get("leases") or {}
+    taken_at = float(snap.get("taken_at", 0.0))
+    run_pins = snap.get("run_pins") or {}
+    legacy_unverified_ids = snap.get("legacy_unverified_ids") or set()
+
+    reconcile_reasons: dict[str, list[str]] = {}
+
+    def add_reason(task_id: str, reason: str) -> None:
+        reasons = reconcile_reasons.setdefault(task_id, [])
+        if reason not in reasons:
+            reasons.append(reason)
+
+    for e in effects:
+        if e["status"] in ("intent", "unknown") or (
+                e["status"] == "dispatching"
+                and not dispatching_is_alive(e, leases, taken_at)):
+            add_reason(e["task_id"], f"効果状態 {e['status']} の照合が必要です")
+
+    verified_summaries: dict[str, dict] = {}
+    for plan in plans:
+        task_id = plan["task_id"]
+        task = by_id.get(task_id)
+        if task is None or task["state"] != "done":
+            continue
+        if plan["error"]:
+            add_reason(task_id, f"入力不正: {plan['error']}")
+            continue
+        eff = _select_task_effect(effects, task_id)
+        eff_res = eff.get("result") if eff and isinstance(eff.get("result"), dict) else {}
+        ver_ref = eff_res.get("verification_ref") if isinstance(eff_res, dict) else None
+        pin = run_pins.get(task_id)
+        exp_run_id = pin["run_id"] if pin else None
+        exp_attempt_no = int(pin["attempt_no"]) if pin else (
+            int(eff["attempts"]) if eff and eff.get("attempts") else None)
+        if task_id in legacy_unverified_ids and pin is None:
+            add_reason(
+                task_id,
+                "旧版で完了した成果物の対象実行が固定されていないため再検証できません")
+            continue
+        state, summary = _artifact_state(
+            root, plan, verification_ref=ver_ref,
+            run_id=exp_run_id, attempt_no=exp_attempt_no)
+        if state != "valid" or summary is None:
+            add_reason(task_id, _reconcile_reason_for_state(state))
+            continue
+        verified_summaries[task_id] = summary
+
+    needs_reconcile_tasks = sorted(reconcile_reasons.keys())
+    return {
+        "by_id": by_id,
+        "reconcile_reasons": reconcile_reasons,
+        "needs_reconcile_tasks": needs_reconcile_tasks,
+        "needs_reconcile": len(needs_reconcile_tasks),
+        "verified_summaries": verified_summaries,
+        "legacy_unverified_ids": legacy_unverified_ids,
+        "stale_dispatching_tasks": {
+            e["task_id"] for e in effects
+            if e["status"] == "dispatching"
+            and not dispatching_is_alive(e, leases, taken_at)
+        },
+    }
+
+
+def _dependency_blocker(plan: dict, by_id: dict[str, dict],
+                        reconcile_reasons: dict[str, list[str]],
+                        legacy_unverified_ids: set[str],
+                        plans_by_task_id: dict[str, dict] | None = None
+                        ) -> str | None:
+    """依存工程が今回の入力で完了・検証済みでなければ理由を返す。"""
+    for dep_step, dep_id in zip(plan.get("dep_steps", []),
+                                plan.get("dep_task_ids", [])):
+        if plans_by_task_id and dep_id in plans_by_task_id \
+                and plans_by_task_id[dep_id]["error"]:
+            return f"依存工程 {dep_step} の入力が不正です"
+        dep_task = by_id.get(dep_id)
+        if dep_task is None or dep_task["state"] != "done":
+            return f"依存工程 {dep_step} が未完了です"
+        if dep_id in legacy_unverified_ids or dep_task.get("legacy_unverified"):
+            return f"依存工程 {dep_step} が旧版未再検証です"
+        if dep_id in reconcile_reasons:
+            return f"依存工程 {dep_step} が照合待ちです"
+    return None
+
+
+def _was_auto_superseded(ledger: Ledger, task_id: str) -> bool:
+    """直近の task_transition (-> held) が superseded_by による自動保留か。"""
+    events = ledger.list_events(task_id=task_id, limit=10000)
+    for ev in reversed(events):
+        if ev.get("type") == "task_transition":
+            payload = ev.get("payload") or {}
+            if payload.get("to") == "held":
+                detail = payload.get("detail") or {}
+                return bool(isinstance(detail, dict) and detail.get("superseded_by"))
+            return False
+    return False
+
+
+def _ensure_single_review(ledger: Ledger, plan: dict, review_step: dict,
+                          summary: dict) -> str:
     goal = plan["goal"]
-    review_id = plan["review_task_id"]
-    if ledger.find_task(review_id) is None:
+    step_id = review_step["step_id"]
+    question = review_step.get(
+        "question", "比較結果を確認して次の進め方を決めてください")
+    base_review_id = (
+        f"{goal['goal_id']}:{step_id}:{plan['input_version'][:12]}")
+    qhash = hashlib.sha256(question.encode("utf-8")).hexdigest()[:8]
+    review_id = base_review_id
+    existing = ledger.find_task(base_review_id)
+    if existing is not None and existing["payload"].get("question") != question:
+        # 質問文が変わった場合は、回答済み・保留中にかかわらず旧回答を流用しない。
+        review_id = f"{base_review_id}:{qhash}"
+        existing = ledger.find_task(review_id)
+
+    if existing is None:
         ledger.create_task(
             review_id,
             f"{goal.get('title', goal['goal_id'])} の確認",
             plan["domain"], state="blocked-user-fact",
             depends_on=[plan["task_id"]],
             payload={"goal_id": goal["goal_id"],
-                     "step_id": review_step["step_id"],
+                     "step_id": step_id,
                      "handler": "user_review",
                      "input_version": plan["input_version"],
-                     "question": review_step.get(
-                         "question",
-                         "比較結果を確認して次の進め方を決めてください"),
+                     "question": question,
+                     "question_hash": qhash,
                      "experiment_id": summary.get("experiment_id")})
-    # 古い入力版への判断依頼を新しい結果へ流用しない（保留へ移す）。
+    elif existing["state"] == "held" \
+            and _was_auto_superseded(ledger, review_id) \
+            and existing["payload"].get("question") == question:
+        # 入力が元の版へ戻り、同じ未回答の質問が自動保留されていた場合は復帰する。
+        # (held -> ready -> blocked-user-fact の許可遷移を使用。回答済み done は開かない)
+        ledger.transition(review_id, "ready",
+                          payload={"restored_from_superseded": True})
+        ledger.transition(review_id, "blocked-user-fact",
+                          payload={"superseded_by": ""})
+
+    # 古い入力版・別質問への未回答依頼だけを保留へ移す（回答済み done は触らない）。
     for task in ledger.list_tasks():
         payload = task["payload"]
         if task["task_id"] != review_id \
                 and payload.get("goal_id") == goal["goal_id"] \
-                and payload.get("step_id") == review_step["step_id"] \
+                and payload.get("step_id") == step_id \
                 and task["state"] == "blocked-user-fact":
             ledger.transition(task["task_id"], "held",
                               payload={"superseded_by": review_id})
     return review_id
 
 
+def _ensure_reviews(ledger: Ledger, plan: dict, summary: dict) -> list[str]:
+    review_steps = plan.get("review_steps") or (
+        [plan["review_step"]] if plan.get("review_step") else [])
+    return [_ensure_single_review(ledger, plan, rs, summary)
+            for rs in review_steps]
+
+
+def _ensure_review(ledger: Ledger, plan: dict, summary: dict) -> str | None:
+    ids = _ensure_reviews(ledger, plan, summary)
+    return ids[0] if ids else None
+
+
 
 def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
-                  plan: dict, disabled: dict) -> dict:
+                  plan: dict, disabled: dict,
+                  *, plans_by_task_id: dict[str, dict] | None = None,
+                  reconcile_reasons: dict[str, list[str]] | None = None) -> dict:
     goal = plan["goal"]
     base = {"goal_id": goal["goal_id"], "task_id": plan["task_id"],
             "input_version": plan["input_version"]}
+    if reconcile_reasons is None:
+        reconcile_reasons = {}
     if disabled["all"] or plan["domain"] in disabled["domains"]:
         return base | {"outcome": "disabled", "executed": False,
                        "reason": disabled["reason"] or "停止中"}
@@ -919,6 +1318,7 @@ def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
             task = ledger.create_task(
                 plan["task_id"], f"{goal.get('title', goal['goal_id'])} 比較",
                 plan["domain"], state="ready",
+                depends_on=list(plan.get("dep_task_ids", [])),
                 payload={"goal_id": goal["goal_id"],
                          "step_id": plan["step"]["step_id"],
                          "handler": "experiment_compare",
@@ -937,10 +1337,22 @@ def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
                                                  "処理します"})
         return base | {"outcome": "invalid_input", "executed": False,
                        "reason": plan["error"]}
+    # 依存工程の解決は今回の親タスクIDに対して行う (R02)。
+    # 過去の子タスクを再利用する経路でも、今回の親との対応と完了検証を確認する。
+    all_tasks_by_id = {t["task_id"]: t for t in ledger.list_tasks()}
+    legacy_ids = {tid for tid, t in all_tasks_by_id.items()
+                  if t.get("legacy_unverified")}
+    blocker = _dependency_blocker(
+        plan, all_tasks_by_id, reconcile_reasons, legacy_ids,
+        plans_by_task_id=plans_by_task_id)
+    if blocker:
+        return base | {"outcome": "waiting_dependency", "executed": False,
+                       "reason": blocker}
     if task is None:
         task = ledger.create_task(
             plan["task_id"], f"{goal.get('title', goal['goal_id'])} 比較",
             plan["domain"], state="ready",
+            depends_on=list(plan.get("dep_task_ids", [])),
             payload={"goal_id": goal["goal_id"],
                      "step_id": plan["step"]["step_id"],
                      "handler": "experiment_compare",
@@ -949,10 +1361,25 @@ def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
                      "spec_hash": plan["spec_hash"],
                      "experiment_id": plan["data"]["experiment_id"]})
     if task["state"] == "done":
-        state, summary = _artifact_state(root, plan)
+        eff = runner.get_effect(plan["task_id"], _effect_input(plan))
+        eff_res = eff.get("result") if eff and isinstance(eff.get("result"), dict) else {}
+        ver_ref = eff_res.get("verification_ref") if isinstance(eff_res, dict) else None
+        pinned = ledger.latest_run_pin(plan["task_id"])
+        exp_run_id = pinned["run_id"] if pinned else None
+        exp_attempt_no = int(pinned["attempt_no"]) if pinned else (
+            int(eff["attempts"]) if eff and eff.get("attempts") else None)
+        if task.get("legacy_unverified") and pinned is None:
+            # 対象の実行・試行が固定されていない旧版完了は、対応を確認できない
+            # ので旗を外さない (専用の再検証手続きは pin の完全一致が必須)。
+            return base | {"outcome": "needs_reconcile", "executed": False,
+                           "reason": "旧版で完了した成果物の対象実行が"
+                                     "固定されていないため再検証できません"}
+        state, summary = _artifact_state(
+            root, plan, verification_ref=ver_ref,
+            run_id=exp_run_id, attempt_no=exp_attempt_no)
         if state != "valid" or summary is None:
             return base | {"outcome": "needs_reconcile", "executed": False,
-                           "reason": "完了済みですが成果物を再検証できません"}
+                           "reason": _reconcile_reason_for_state(state)}
         if task.get("legacy_unverified"):
             # 旧版で完了した操作は、成果物の実体を再検証できたときだけ旗を外す
             # (再実行しない。検証できなければ旗を残し、依存を解放しない。P0-07)。
@@ -960,19 +1387,10 @@ def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
             item = {"path": str(comparison_path), "kind": "json",
                     "verified": True, "sha256": summary["sha256"],
                     "size": summary["bytes"], "task_id": plan["task_id"],
-                    "input_version": plan["input_version"],
-                    "spec_hash": plan["spec_hash"]}
-            pinned = ledger.latest_run_pin(plan["task_id"])
-            if pinned is None:
-                # 対象の実行・試行が固定されていない旧版完了は、対応を確認できない
-                # ので旗を外さない (専用の再検証手続きは pin の完全一致が必須)。
-                return base | {"outcome": "needs_reconcile", "executed": False,
-                               "reason": "旧版で完了した成果物の対象実行が"
-                                         "固定されていないため再検証できません"}
-            item["run_id"] = pinned["run_id"]
-            item["attempt_no"] = pinned["attempt_no"]
-            item["input_version"] = pinned["input_version"]
-            item["spec_hash"] = pinned["spec_hash"]
+                    "input_version": pinned["input_version"],
+                    "spec_hash": pinned["spec_hash"],
+                    "run_id": pinned["run_id"],
+                    "attempt_no": pinned["attempt_no"]}
             try:
                 ledger.reverify_legacy_done(
                     plan["task_id"], [item], run_id=pinned["run_id"],
@@ -982,17 +1400,11 @@ def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
             except KernelError:
                 return base | {"outcome": "needs_reconcile", "executed": False,
                                "reason": "旧版で完了した成果物を再検証できません"}
-        review_id = _ensure_review(ledger, plan, summary)
+        review_ids = _ensure_reviews(ledger, plan, summary)
         return base | {"outcome": "already_done", "executed": False,
-                       "review_task_id": review_id, "summary": summary}
-    # 依存工程が終わっていなければ実行しない。旧版未再検証の done では解放しない (P0-07)。
-    for dep in plan["step"].get("depends_on", []):
-        dep_id = f"{goal['goal_id']}:{dep}:{plan['input_version'][:12]}"
-        dep_task = ledger.find_task(dep_id)
-        if dep_task is None or dep_task["state"] != "done" \
-                or dep_task.get("legacy_unverified"):
-            return base | {"outcome": "waiting_dependency", "executed": False,
-                           "reason": f"依存工程 {dep} が未完了です"}
+                       "review_task_id": review_ids[0] if review_ids else None,
+                       "review_task_ids": review_ids,
+                       "summary": summary}
     effect = runner.get_effect(plan["task_id"], _effect_input(plan))
     if task["state"] in ("failed", "held"):
         if effect and int(effect.get("attempts", 0)) >= MAX_ATTEMPTS:
@@ -1028,7 +1440,10 @@ def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
         def effect_fn():
             nonlocal executed
             executed = True
-            return _write_artifact(root, plan)
+            cur_eff = runner.get_effect(plan["task_id"], _effect_input(plan))
+            cur_attempt = int((cur_eff or {}).get("attempts") or attempt_no)
+            return _write_artifact(
+                root, plan, run_id=run_id, attempt_no=cur_attempt)
 
         # PRE-C01: 実際に実行する関数そのものを組み込み処理として登録する。
         # 工程名だけの登録では local_only 実行・未適用照合を許可しない。
@@ -1040,16 +1455,37 @@ def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
                             spec_hash=plan["spec_hash"],
                             local_only=True, pin=pin_spec)
         if result["status"] in ("confirmed", "duplicate_confirmed", "unknown",
-                                "needs_reconcile") and result.get("attempts"):
+                                "needs_reconcile", "attempts_exhausted") \
+                and result.get("attempts"):
             attempt_no = int(result["attempts"])
         if result["status"] == "needs_reconcile":
-            state, summary = _artifact_state(root, plan)
+            eff_res = result.get("result") if isinstance(result.get("result"), dict) else {}
+            ver_ref = eff_res.get("verification_ref") if isinstance(eff_res, dict) else None
+            state, summary = _artifact_state(
+                root, plan, verification_ref=ver_ref,
+                run_id=run_id, attempt_no=attempt_no)
+            if state == "verification_missing":
+                # 比較成果物は検証済みで検証記録だけ欠落している場合、
+                # 固定済み実行情報と一致するときだけ比較を再実行せず再構成する。
+                pinned = ledger.latest_run_pin(plan["task_id"])
+                if pinned is not None and (
+                        pinned["run_id"], pinned["attempt_no"],
+                        pinned["input_version"], pinned["spec_hash"],
+                        pinned["required"]) == (
+                        pin_spec["run_id"], attempt_no,
+                        pin_spec["input_version"], pin_spec["spec_hash"],
+                        ledger._normalize_pin(
+                            pin_spec["run_id"], attempt_no,
+                            pin_spec["input_version"], pin_spec["spec_hash"],
+                            pin_spec["required"])[0]):
+                    state, summary = _reconstruct_verification(
+                        root, plan, run_id=run_id, attempt_no=attempt_no)
             if state == "valid" and summary is not None:
                 result = runner.reconcile(
                     plan["task_id"], _effect_input(plan),
                     lambda: (True, summary), lease=lease)
             elif state == "absent":
-                # ローカル成果物が無い＝未適用が確定。再試行は1回だけ。
+                # ローカル成果物が無い＝未適用が確定。
                 # ローカル実験専用: scope=local の操作だけ、成果物不在を
                 # 未適用の証明として扱う。外部操作へ流用しない (P0-01)。
                 prior_eff = runner.get_effect(plan["task_id"], _effect_input(plan))
@@ -1064,27 +1500,34 @@ def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
                                    "executed": executed,
                                    "reason": rec.get("reason")
                                              or "照合で未適用が確定しませんでした"}
-                # 照合成功を確認してから、次の試行を新しい固定条件で開始する。
-                result = runner.run(plan["task_id"], _effect_input(plan),
-                                    effect_fn, lease=lease,
-                                    stop_domain=plan["domain"],
-                            skill=str((plan.get("step") or {}).get("skill") or ""),
-                                    spec_hash=plan["spec_hash"],
-                                    local_only=True, pin=pin_spec)
-                if result.get("attempts"):
-                    attempt_no = int(result["attempts"])
+                # 照合成功を確認してから、上限内なら新しい固定条件で再試行する。
+                if int(rec.get("attempts") or 0) >= MAX_ATTEMPTS:
+                    result = rec | {"status": "attempts_exhausted",
+                                    "executed": False}
+                else:
+                    result = runner.run(plan["task_id"], _effect_input(plan),
+                                        effect_fn, lease=lease,
+                                        stop_domain=plan["domain"],
+                                        skill=str((plan.get("step") or {}).get("skill") or ""),
+                                        spec_hash=plan["spec_hash"],
+                                        local_only=True, pin=pin_spec)
+                    if result.get("attempts"):
+                        attempt_no = int(result["attempts"])
             else:
                 return base | {"outcome": "needs_reconcile",
                                "executed": executed,
-                               "reason": "成果物が期待と一致しません。"
-                                         "再実行せず照合してください"}
+                               "reason": _reconcile_reason_for_state(state)}
         if result["status"] in ("confirmed", "duplicate_confirmed"):
-            state, summary = _artifact_state(root, plan)
+            eff_res = result.get("result") if isinstance(result.get("result"), dict) else {}
+            ver_ref = eff_res.get("verification_ref") if isinstance(eff_res, dict) else None
+            state, summary = _artifact_state(
+                root, plan, verification_ref=ver_ref,
+                run_id=run_id, attempt_no=attempt_no)
             if state != "valid" or summary is None:
                 return base | {"outcome": "needs_reconcile",
                                "executed": executed,
-                               "reason": "確定済みですが成果物を検証できません"}
-            comparison_path, _ = _artifact_paths(root, plan)
+                               "reason": _reconcile_reason_for_state(state)}
+            comparison_path, _ = _artifact_paths(root, plan, attempt_no=attempt_no)
             # 完了条件は実行開始 (intent 確定) と同じトランザクションで固定済み
             # でなければならない。実行結果の取得後に初めて固定する経路は
             # 持たない (P0-06)。固定が無い・実行時と違うなら照合手続きへ回す。
@@ -1113,9 +1556,21 @@ def _process_plan(root: Path, ledger: Ledger, runner: TwoPhaseRunner,
                            "run_id": run_id, "attempt_no": attempt_no,
                            "input_version": plan["input_version"],
                            "spec_hash": plan["spec_hash"]}])
-            review_id = _ensure_review(ledger, plan, summary)
+            review_ids = _ensure_reviews(ledger, plan, summary)
             return base | {"outcome": "done", "executed": executed,
-                           "review_task_id": review_id, "summary": summary}
+                           "review_task_id": review_ids[0] if review_ids else None,
+                           "review_task_ids": review_ids,
+                           "summary": summary}
+        if result["status"] == "attempts_exhausted":
+            # 未適用が確定し試行上限に達したので running のまま残さず failed へ。
+            cur_task = ledger.get_task(plan["task_id"])
+            if cur_task["state"] == "running":
+                ledger.transition(
+                    plan["task_id"], "failed", lease=lease,
+                    payload={"error": f"試行上限 {MAX_ATTEMPTS} 回に達しました",
+                             "reason_code": "attempts_exhausted"})
+            return base | {"outcome": "attempts_exhausted", "executed": executed,
+                           "reason": f"試行上限 {MAX_ATTEMPTS} 回に達しました"}
         if result["status"] == "unknown":
             return base | {"outcome": "needs_reconcile", "executed": executed,
                            "reason": "実行結果が成否不明です。再実行せず"
@@ -1136,9 +1591,18 @@ def _write_if_changed(path: Path, data: bytes) -> bool:
     return True
 
 
-def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict) -> list[str]:
+def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict,
+                      *, plans: list[dict] | None = None) -> list[str]:
+    if plans is None:
+        plans = _plans(root, _load_goals(root))
     snap = _ledger_snapshot(root)
-    tasks, effects = snap["tasks"], snap["effects"]
+    inspected = _inspect_runtime_state(root, plans, snap)
+    tasks = snap["tasks"]
+    by_id = inspected["by_id"]
+    reconcile_reasons = inspected["reconcile_reasons"]
+    needs_reconcile_tasks = inspected["needs_reconcile_tasks"]
+    verified_summaries = inspected["verified_summaries"]
+    stale_dispatching_tasks = inspected["stale_dispatching_tasks"]
     items = [TaskItem(t["task_id"], t["domain"] or "dev", t["title"],
                       t["state"]) for t in tasks]
     approvals = [
@@ -1149,32 +1613,31 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict) -> list[str
                      "question": t["payload"].get("question", "")},
             risk=("要回答" if t["state"] == "blocked-user-fact" else "要承認"))
         for t in tasks if t["state"] in ("blocked-gate", "blocked-user-fact")]
-    # 夜間成果: 目標ごとに最新の完了比較だけを数える（再描画で増えない）。
-    latest: dict[str, tuple[float, dict, dict]] = {}
-    effect_by_task = {e["task_id"]: e for e in effects
-                      if e["status"] == "confirmed" and e["result"]}
-    for t in tasks:
-        if t["state"] != "done" \
-                or t["payload"].get("handler") != "experiment_compare":
-            continue
-        effect = effect_by_task.get(t["task_id"])
-        if not effect:
-            continue
-        goal_id = t["payload"].get("goal_id", t["task_id"])
-        if goal_id not in latest or t["updated_at"] > latest[goal_id][0]:
-            latest[goal_id] = (t["updated_at"], t, effect["result"])
+
+    # 夜間成果・報告: 今回の入力版に対応する検証済み成果だけを選ぶ (R01/R03/R04)。
+    # updated_at の新旧ではなく、現在の plans に含まれ利用可能な成果だけを使う。
     night_results = []
     summaries = []
     unreadable_results: list[str] = []
-    for goal_id in sorted(latest):
-        _, task, summary = latest[goal_id]
+    for plan in plans:
+        task_id = plan["task_id"]
+        task = by_id.get(task_id)
+        if task is None or task["state"] != "done":
+            continue
+        if task_id in reconcile_reasons or task_id not in verified_summaries:
+            continue
+        summary = verified_summaries[task_id]
         comparison_path = root / summary.get("artifact_ref", "")
+        verification_path = root / summary.get("verification_ref", "")
+        if not verification_path.is_file():
+            reconcile_reasons.setdefault(task_id, []).append("検証記録がありません")
+            continue
         try:
-            result = json.loads(comparison_path.read_text(encoding="utf-8"))
+            result = json.loads(comparison_path.read_text(encoding="utf-8"),
+                                parse_constant=_reject_constant)
             line = _summary_line(result)
-        except (OSError, ValueError, KeyError):
-            # 成果物を読めないときは完了として見せない (R11)。読めない旨を
-            # 載せ、成果数・夜間成果には数えない。
+        except (OSError, ValueError, KeyError, TypeError):
+            # 成果物や数値型が壊れた場合も例外終了せず完了から除外する (R01)。
             unreadable_results.append(
                 f"実験 {summary.get('experiment_id')} の成果物を読めません。"
                 "完了扱いにせず確認してください。")
@@ -1184,16 +1647,8 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict) -> list[str
             domain=task["domain"] or "dev",
             title=f"実験 {summary.get('experiment_id')} の比較",
             summary=line, evidence_count=1))
-    from agent_large.ui.live import dispatching_is_alive
-    leases = snap.get("leases") or {}
-    taken_at = float(snap.get("taken_at", 0.0))
-    # ui/live.py と同じ共通判定: 期限切れ・世代不一致の dispatching 効果は
-    # 実行中ではなく回復待ちへ一本化する (R11)。
-    stale_dispatching_tasks = {
-        e["task_id"] for e in effects
-        if e["status"] == "dispatching"
-        and not dispatching_is_alive(e, leases, taken_at)
-    }
+
+    needs_reconcile_tasks = sorted(reconcile_reasons.keys())
     running_loops = [{"loop_id": t["task_id"], "domain": t["domain"],
                       "title": t["title"], "state": "running"}
                      for t in tasks
@@ -1213,12 +1668,9 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict) -> list[str
         entry["domain_label"] = cfg.label(entry["domain"])
     dashboard["revision"] = snap["revision"]
     dashboard["domain_labels"] = dict(cfg.labels)
+    dashboard["needs_reconcile"] = len(needs_reconcile_tasks)
+    dashboard["needs_reconcile_tasks"] = needs_reconcile_tasks
 
-    needs_reconcile = [
-        e for e in effects
-        if e["status"] in ("intent", "unknown")
-        or (e["status"] == "dispatching"
-            and not dispatching_is_alive(e, leases, taken_at))]
     waiting = [t for t in tasks
                if t["state"] in ("blocked-gate", "blocked-user-fact")]
     failed = [t for t in tasks if t["state"] == "failed"]
@@ -1229,9 +1681,14 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict) -> list[str
             lines += [f"停止中: {disabled['reason'] or '停止設定により自動実行しません'}",
                       f"停止範囲: {'全体' if disabled['all'] else ', '.join(disabled['domains'])}",
                       ""]
-        if needs_reconcile:
-            lines += [f"照合待ち: {len(needs_reconcile)}件"
-                      "（再実行せず成果物と照合してください）", ""]
+        if needs_reconcile_tasks:
+            lines.append(
+                f"照合待ち: {len(needs_reconcile_tasks)}件"
+                "（再実行せず成果物と照合してください）")
+            for tid in needs_reconcile_tasks:
+                reason_text = " / ".join(reconcile_reasons.get(tid) or ["要照合"])
+                lines.append(f"- {tid}: {reason_text}")
+            lines.append("")
         for text in unreadable_results:
             lines += [text, ""]
         if summaries:
@@ -1274,6 +1731,28 @@ def _generate_reports(root: Path, cfg: DomainConfig, disabled: dict) -> list[str
     return [f"private/reports/{name}" for name in changed]
 
 
+def _compute_exit(outcomes: list[dict], *, disabled: dict,
+                  needs_reconcile: int) -> tuple[int, list[str]]:
+    """終了コードと個別理由。優先順: 3 (停止・照合待ち) > 2 (入力不正) > 1 (実行・検証失敗) > 0。"""
+    reasons: list[str] = []
+    code = 0
+    if any(o.get("outcome") in ("failed", "attempts_exhausted") for o in outcomes):
+        reasons.append("execution_failed")
+        code = max(code, 1)
+    if any(o.get("outcome") == "invalid_input" for o in outcomes):
+        reasons.append("invalid_input")
+        code = max(code, 2)
+    if disabled.get("all") or any(
+            o.get("outcome") in ("disabled", "stopped") for o in outcomes):
+        reasons.append("disabled")
+        code = 3
+    if needs_reconcile or any(
+            o.get("outcome") == "needs_reconcile" for o in outcomes):
+        reasons.append("needs_reconcile")
+        code = 3
+    return code, reasons
+
+
 def run_once(root: str | Path, dry_run: bool = False,
              max_steps: int = 10, time_limit_seconds: float = 300.0
              ) -> tuple[dict, int]:
@@ -1286,14 +1765,29 @@ def run_once(root: str | Path, dry_run: bool = False,
     plans = _plans(root, goals)
     if dry_run:
         snap = _ledger_snapshot(root)
-        by_id = {t["task_id"]: t for t in snap["tasks"]}
+        inspected = _inspect_runtime_state(root, plans, snap)
+        by_id = inspected["by_id"]
+        reconcile_reasons = inspected["reconcile_reasons"]
+        legacy_ids = inspected["legacy_unverified_ids"]
+        plans_by_task_id = {p["task_id"]: p for p in plans}
         planned = []
+        preview_outcomes = []
         for plan in plans:
             task = by_id.get(plan["task_id"])
+            reason = plan["error"] or ""
             if disabled["all"] or plan["domain"] in disabled["domains"]:
                 action = "disabled"
+                reason = disabled["reason"] or "停止中"
             elif plan["error"]:
                 action = "invalid_input"
+            elif plan["task_id"] in reconcile_reasons:
+                action = "needs_reconcile"
+                reason = " / ".join(reconcile_reasons[plan["task_id"]])
+            elif (blocker := _dependency_blocker(
+                    plan, by_id, reconcile_reasons, legacy_ids,
+                    plans_by_task_id=plans_by_task_id)):
+                action = "waiting_dependency"
+                reason = blocker
             elif task and task["state"] == "done":
                 action = "already_done"
             elif task and task["state"] in ("blocked-gate",
@@ -1305,13 +1799,19 @@ def run_once(root: str | Path, dry_run: bool = False,
                 "goal_id": plan["goal"]["goal_id"],
                 "task_id": plan["task_id"], "action": action,
                 "input_version": plan["input_version"],
-                "reason": plan["error"] or "",
+                "reason": reason,
                 "needs_approval": False,
             })
+            preview_outcomes.append({"outcome": action})
+        preview_code, exit_reasons = _compute_exit(
+            preview_outcomes, disabled=disabled,
+            needs_reconcile=inspected["needs_reconcile"])
         return {"root": str(root), "dry_run": True, "planned": planned,
+                "needs_reconcile": inspected["needs_reconcile"],
+                "needs_reconcile_tasks": inspected["needs_reconcile_tasks"],
+                "exit_reasons": exit_reasons,
                 "disabled": disabled,
-                "revision": snap["revision"]}, \
-            (3 if disabled["all"] else 0)
+                "revision": snap["revision"]}, preview_code
     schema = schema_version_of(_paths(root)["ledger"])
     if schema < SCHEMA_VERSION:
         raise LocalLoopError(
@@ -1327,9 +1827,14 @@ def run_once(root: str | Path, dry_run: bool = False,
         goals = _load_goals(root)
         disabled = _load_disabled(root)
         plans = _plans(root, goals)
+        plans_by_task_id = {p["task_id"]: p for p in plans}
+        snap = _ledger_snapshot(root)
+        reconcile_reasons = dict(
+            _inspect_runtime_state(root, plans, snap)["reconcile_reasons"])
         ledger = Ledger(str(_paths(root)["ledger"]))
         runner = TwoPhaseRunner(
-            ledger, killswitch=KillSwitch(_paths(root)["disabled"].parent))
+            ledger, killswitch=KillSwitch(_paths(root)["disabled"].parent),
+            max_attempts=MAX_ATTEMPTS)
         # ローカル実験の成果物書込み関数は _process_plan が実関数を
         # register_local_builtin で登録する (PRE-C01)。
         for plan in plans:
@@ -1345,18 +1850,22 @@ def run_once(root: str | Path, dry_run: bool = False,
                                  "outcome": "deferred_time_limit",
                                  "executed": False})
                 continue
-            outcome = _process_plan(root, ledger, runner, plan, disabled)
+            outcome = _process_plan(
+                root, ledger, runner, plan, disabled,
+                plans_by_task_id=plans_by_task_id,
+                reconcile_reasons=reconcile_reasons)
+            if outcome["outcome"] == "needs_reconcile":
+                reconcile_reasons.setdefault(plan["task_id"], []).append(
+                    outcome.get("reason") or "要照合")
+            elif outcome["outcome"] in ("done", "already_done"):
+                reconcile_reasons.pop(plan["task_id"], None)
             executed += bool(outcome.get("executed"))
             outcomes.append(outcome)
-        written = _generate_reports(root, cfg, disabled)
+        written = _generate_reports(root, cfg, disabled, plans=plans)
     status_result, _ = status(root)
-    exit_code = 0
-    if any(o["outcome"] in ("invalid_input", "failed", "attempts_exhausted")
-           for o in outcomes):
-        exit_code = 1
-    if any(o["outcome"] in ("needs_reconcile", "disabled", "stopped")
-           for o in outcomes) or status_result["needs_reconcile"]:
-        exit_code = 3
+    exit_code, exit_reasons = _compute_exit(
+        outcomes, disabled=disabled,
+        needs_reconcile=status_result["needs_reconcile"])
     result = {
         "root": str(root),
         "dry_run": False,
@@ -1367,6 +1876,8 @@ def run_once(root: str | Path, dry_run: bool = False,
         "done": status_result["done"],
         "waiting_for_user": status_result["waiting_for_user"],
         "needs_reconcile": status_result["needs_reconcile"],
+        "needs_reconcile_tasks": status_result["needs_reconcile_tasks"],
+        "exit_reasons": exit_reasons,
         "disabled": disabled,
         "external_submissions": 0,
     }

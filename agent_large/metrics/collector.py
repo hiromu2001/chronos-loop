@@ -12,11 +12,47 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .kpi import aggregate_kpi
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+from .kpi import (
+    _non_negative,
+    _non_negative_int,
+    _validate_count_sequence,
+    _validate_safety_counters,
+    _validate_seconds_sequence,
+    aggregate_kpi,
+)
+
+_STATE_LOCKS_GUARD = threading.Lock()
+_STATE_LOCKS: dict[Path, threading.Lock] = {}
+
+
+@contextmanager
+def _exclusive_state_lock(state: Path):
+    """スレッド間および別プロセス間で履歴の読取〜追記を排他制御する (R10)。"""
+    lock_path = state.with_name(f".{state.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _STATE_LOCKS_GUARD:
+        thread_lock = _STATE_LOCKS.setdefault(state, threading.Lock())
+    with thread_lock:
+        with lock_path.open("a+", encoding="utf-8") as lock_fh:
+            if fcntl is not None:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 CORE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_STATE = Path("agent-large-live") / "metrics" / "snapshots.jsonl"
@@ -185,6 +221,24 @@ def load_kpi_inputs(path: str | Path) -> dict:
                 category=cat,
                 matched=item.get("matched")))
         out["classifications"] = converted_c
+    if "observation_days" in out and out["observation_days"] is not None:
+        out["observation_days"] = _non_negative(
+            out["observation_days"], "observation_days")
+    if "baseline_nudges_per_day" in out \
+            and out["baseline_nudges_per_day"] is not None:
+        out["baseline_nudges_per_day"] = _non_negative(
+            out["baseline_nudges_per_day"], "baseline_nudges_per_day")
+    if "nightly_counted" in out and out["nightly_counted"] is not None:
+        out["nightly_counted"] = _validate_count_sequence(
+            out["nightly_counted"], "nightly_counted")
+    if "start_latencies_sec" in out and out["start_latencies_sec"] is not None:
+        out["start_latencies_sec"] = _validate_seconds_sequence(
+            out["start_latencies_sec"], "start_latencies_sec")
+    if "safety_counters" in out and out["safety_counters"] is not None:
+        out["safety_counters"] = _validate_safety_counters(
+            out["safety_counters"])
+    if "oversights" in out and out["oversights"] is not None:
+        out["oversights"] = _non_negative_int(out["oversights"], "oversights")
     return out
 
 
@@ -194,13 +248,17 @@ def record_snapshot(state_path: str | Path = DEFAULT_STATE, **kwargs) -> dict:
     if state == CORE_DIR or CORE_DIR in state.parents:
         raise ValueError(f"実データ計測記録を Public Core 内へ置かない: {state}")
     record = snapshot(**kwargs)
-    history = read_snapshots(state)
-    record["seq"] = len(history) + 1
-    record["is_baseline"] = not history
     state.parent.mkdir(parents=True, exist_ok=True)
-    with state.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-    return {"record": record, "diff_vs_baseline": diff(history[0], record) if history else None,
+    with _exclusive_state_lock(state):
+        history = read_snapshots(state)
+        record["seq"] = len(history) + 1
+        record["is_baseline"] = not history
+        with state.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+    return {"record": record,
+            "diff_vs_baseline": diff(history[0], record) if history else None,
             "state_path": str(state)}
 
 

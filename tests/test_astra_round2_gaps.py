@@ -719,8 +719,10 @@ class P008Stop(Tmp):
 
     def test_local_loop_exit_code_treats_stopped_and_exhausted_as_nonzero(self):
         src = (ROOT / "agent_large/local_loop.py").read_text(encoding="utf-8")
-        self.assertIn('"invalid_input", "failed", "attempts_exhausted"', src)
-        self.assertIn('"needs_reconcile", "disabled", "stopped"', src)
+        self.assertIn('"failed", "attempts_exhausted"', src)
+        self.assertIn('"invalid_input"', src)
+        self.assertIn('"disabled", "stopped"', src)
+        self.assertIn('"needs_reconcile"', src)
 
 
 # =============================================================== P0-09

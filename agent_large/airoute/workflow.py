@@ -1530,36 +1530,96 @@ class StageWorkflow:
             answer=str(answer))
 
     # --- 3工程パイプライン -------------------------------------------------
+    def _reusable_completed_stage(self, job_id: str, role: str, prompt: str,
+                                  input_digest: str, diff_id: str) -> dict | None:
+        """完了記録・入力・親完了ID・設定版・差分IDがすべて一致するときだけ返す。"""
+        if self._stop_reason():
+            return None
+        if (job_id, role, body_digest(prompt)) in self._unknown:
+            return None
+        try:
+            data = self._pending_snapshot()
+        except Exception:
+            return None
+        completed_map = (data.get("completed_stages") or {}).get(job_id) or {}
+        rec = completed_map.get(role)
+        if not self._completion_valid(rec, role, completed_map):
+            return None
+        if str(rec.get("input_digest") or "") != str(input_digest):
+            return None
+        if str(rec.get("diff_id") or "") != str(diff_id or ""):
+            return None
+        done_seq = int(rec.get("seq") or 0)
+        for req in (data.get("requests") or {}).values():
+            if not isinstance(req, dict) \
+                    or req.get("job_id") != job_id \
+                    or req.get("role") != role \
+                    or str(req.get("user_id", "")) != self.user_id \
+                    or req.get("vm_generation") != self.vm_generation \
+                    or (req.get("vm_id") and self.vm_id
+                        and req.get("vm_id") != self.vm_id):
+                continue
+            if int(req.get("seq") or 0) > done_seq \
+                    and req.get("state") in ("pending", "expired", "superseded"):
+                return None
+        if self._earlier_stage_blocker(
+                job_id, role, data, require_completed=True) is not None:
+            return None
+        if self.journal is not None:
+            try:
+                unresolved = self.journal.unresolved()
+            except Exception:
+                return None
+            prefix = self._journal_prefix(job_id, role)
+            if any(k.startswith(prefix) for k in unresolved):
+                return None
+        return rec
+
     def run_pipeline(self, prompts: dict, job_id: str,
                      diff_id: str = "") -> dict:
         stages: dict[str, dict] = {}
         status, reason_code = "ok", ""
+        job_id = str(job_id)
+        prior_reexecuted = False
         for role in CORE_ROLES:
             prompt = (prompts or {}).get(role)
             if prompt is None:
                 result = self._result(
                     status="held", reason_code="missing_prompt", role=role,
                     desired_target=None, actual_target=None,
-                    job_id=str(job_id), stage_id=role)
+                    job_id=job_id, stage_id=role)
                 stages[role] = result
                 status, reason_code = result["status"], result["reason_code"]
                 break
+            stage_diff = diff_id if role == "review" else ""
             digest = hashlib.sha256(
-                f"{role}\n{prompt}\n{diff_id if role == 'review' else ''}"
+                f"{role}\n{prompt}\n{stage_diff}"
                 .encode("utf-8")).hexdigest()
+            if not prior_reexecuted:
+                reused = self._reusable_completed_stage(
+                    job_id, role, str(prompt), digest, stage_diff)
+                if reused is not None:
+                    stages[role] = self._result(
+                        status="ok", reason_code="reused_completed",
+                        role=role,
+                        desired_target=str(reused.get("actual_target") or ""),
+                        actual_target=str(reused.get("actual_target") or ""),
+                        job_id=job_id, stage_id=role)
+                    continue
             result = self.run_stage(
-                role, str(prompt), job_id=str(job_id), stage_id=role,
+                role, str(prompt), job_id=job_id, stage_id=role,
                 input_digest=digest,
-                diff_id=diff_id if role == "review" else "",
+                diff_id=stage_diff,
                 require_prior_completed=True)
             stages[role] = result
             if result["status"] != "ok":
                 # 前工程が保留・失敗なら後続を呼ばない。
                 status, reason_code = result["status"], result["reason_code"]
                 break
+            prior_reexecuted = True
         return {
             "status": status, "reason_code": reason_code,
-            "job_id": str(job_id), "revision": self.revision,
+            "job_id": job_id, "revision": self.revision,
             "stages": stages, "results": list(stages.values()),
             "answer": stages[CORE_ROLES[-1]]["answer"]
                       if status == "ok" and CORE_ROLES[-1] in stages else "",
